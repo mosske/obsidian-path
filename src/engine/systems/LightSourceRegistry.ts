@@ -182,16 +182,25 @@ export class LightSourceRegistry {
   }
 
   /**
-   * Iterate every registered source with its CURRENT live position — used by
-   * the Phase C debug overlay to draw visibility polygons. `resolve()` returns
-   * null for sources whose owner is mid-bake (skip those).
+   * Iterate every registered source with its CURRENT live position, color,
+   * and base intensity — used by the Phase C debug overlay (visibility
+   * polygons) and the Phase D shadow-mask veil (light cut-outs). `light` is
+   * skipped for Canvas-fallback bookkeeping; `resolve()` returning a null
+   * position is already handled by the stored light object.
    */
   forEachSource(
-    cb: (key: string, x: number, y: number, radius: number) => void,
+    cb: (
+      key: string,
+      x: number,
+      y: number,
+      radius: number,
+      color: number,
+      intensity: number,
+    ) => void,
   ): void {
     for (const [key, { source, light }] of this.managed.entries()) {
       if (!light) continue; // Canvas fallback has no live light object.
-      cb(key, light.x, light.y, source.radius);
+      cb(key, light.x, light.y, source.radius, source.color, source.intensity ?? 1);
     }
   }
 }
@@ -204,4 +213,38 @@ function hashKey(key: string): number {
   let h = 0;
   for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;
   return ((h >>> 0) % 1000) / 1000 * Math.PI * 2;
+}
+
+/** Options for the window-shaft preset below. */
+export interface WindowShaftOptions {
+  /** Warm candle/hearth light (true, default) vs cool moonlit light. */
+  warm?: boolean;
+  /** Light reach in px (default 90 — a shaft spills just past the sill). */
+  radius?: number;
+  /** Blend strength 0..1 (default 0.5 — shafts are gentle pools). */
+  intensity?: number;
+}
+
+/**
+ * Window light-shaft preset (Lighting Phase D). A soft, gently shimmering
+ * pool placed at a window position: when towns/interiors arrive, each window
+ * attaches one of these so light spills onto the ground just outside (and
+ * rooms glow from within). The tiny flicker reads as candlelight catching
+ * a draft. Until the interior content layer exists this is API-only — the
+ * registry is shaped for it, and the shadow-mask veil renders it the moment
+ * a building attaches one.
+ */
+export function makeWindowShaft(
+  x: number,
+  y: number,
+  opts: WindowShaftOptions = {},
+): LightSource {
+  return {
+    x,
+    y,
+    radius: opts.radius ?? 90,
+    color: opts.warm === false ? 0xa8c4dc : 0xffc98a,
+    intensity: opts.intensity ?? 0.5,
+    flicker: { amplitude: 0.06, speed: 3.1 },
+  };
 }

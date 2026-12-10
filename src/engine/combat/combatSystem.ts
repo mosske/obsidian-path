@@ -50,6 +50,12 @@ export class CombatSystem {
   private readonly spawnRadius = 96; // px around the player where packs form
   private readonly minAlive = 2;
 
+  /**
+   * Night/hunt bias (Phase D schedule hook): the scene pushes the sky clock's
+   * phase here — monsters fielded or alive at night strike harder and tighter.
+   */
+  private nightMult = 1;
+
   /** Current floor — drives how many enemies field (set by GameManager). */
   public floor = 0;
 
@@ -105,6 +111,17 @@ export class CombatSystem {
     let b = DEPTH_BANDS[0];
     for (const band of DEPTH_BANDS) if (this.floor >= band.at) b = band;
     return DEPTH_BANDS.indexOf(b);
+  }
+
+  /**
+   * Set the night/hunt bias for every live enemy AND every future spawn
+   * (Phase D: driven by LightingSystem.onPhaseChange). 1 = neutral daylight;
+   * >1 at night shortens strike cooldowns and tightens pack spacing via the
+   * enemy's composed aggression.
+   */
+  public setNightAggression(mult: number): void {
+    this.nightMult = Math.max(0.5, mult);
+    for (const e of this.enemies) e.setNightFactor(this.nightMult);
   }
 
   /** Biome key at a world coordinate — the terrain an encounter spawns from. */
@@ -208,6 +225,8 @@ export class CombatSystem {
     // Deeper floors make the same foe move faster, strike more often, and pack tighter.
     enemy.setSpeedScale(s.speed);
     enemy.setAggression(s.aggression);
+    // Night bias applies at birth too — a monster spawned after dusk hunts hot.
+    enemy.setNightFactor(this.nightMult);
     this.onSpawn?.(enemy);
     this.enemies.push(enemy);
   }

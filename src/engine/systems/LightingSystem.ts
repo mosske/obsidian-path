@@ -40,6 +40,18 @@ const AMBIENT_KEYFRAMES: AmbientKeyframe[] = [
 ];
 
 /**
+ * Per-biome ambient color bleed (Lighting Phase D). Multiplied into the sky
+ * clock's ambient curve so each biome tints the whole world's light: the
+ * Veil-corrupted wastes lean violet, the ember hollows warm, the frostreach
+ * cools. Naturalistic biomes (when they arrive) simply map to no tint.
+ */
+export const BIOME_AMBIENT_TINTS: Record<string, [number, number, number]> = {
+  obsidian: [0.9, 0.84, 1.0], // violet-tinged wastes
+  ember: [1.0, 0.9, 0.82], // warm hollows
+  frost: [0.86, 0.95, 1.0], // cold reach
+};
+
+/**
  * Dynamic ambient lighting + sky clock (Lighting Phase A).
  *
  * Two responsibilities, deliberately kept separate from the point-light work
@@ -67,8 +79,10 @@ export class LightingSystem {
 
   /** Time-of-day 0..1. 0 = dawn, 0.5 = noon; wraps every `dayLengthMs`. */
   private t = DEFAULT_START_T;
-  /** Interpolated ambient RGB for the current time-of-day. */
+  /** Interpolated ambient RGB for the current time-of-day (biome-tinted). */
   private ambient: [number, number, number] = [1, 1, 1];
+  /** Optional per-biome color bleed, multiplied into the ambient curve. */
+  private biomeTint: [number, number, number] | null = null;
   private phase: DayPhase = "day";
 
   /** True only when the WebGL Light2D pipeline is actually live this session. */
@@ -81,7 +95,7 @@ export class LightingSystem {
     this.scene = scene;
     this.dayLengthMs = Math.max(1000, dayLengthMs);
     this.active = this.tryEnable();
-    this.ambient = this.sampleAmbient(this.t);
+    this.ambient = this.tint(this.sampleAmbient(this.t));
     this.phase = this.phaseFor(this.t);
     if (this.active) this.applyAmbient();
   }
@@ -105,7 +119,7 @@ export class LightingSystem {
    */
   update(deltaMs: number): void {
     this.t = (this.t + deltaMs / this.dayLengthMs) % 1;
-    this.ambient = this.sampleAmbient(this.t);
+    this.ambient = this.tint(this.sampleAmbient(this.t));
 
     const next = this.phaseFor(this.t);
     if (next !== this.phase) {
@@ -124,6 +138,40 @@ export class LightingSystem {
   /** Current day phase. For schedules + HUD. */
   get currentPhase(): DayPhase {
     return this.phase;
+  }
+
+  /**
+   * Current darkness level 0..~0.44 derived from the ambient curve's
+   * luminance — the ShadowMaskSystem's veil alpha (Phase D). Bright noon
+   * (luminance 1) yields 0; deep night bottoms out around 0.44, enough to
+   * read as night without swallowing the world (readability pillar).
+   */
+  get darkness(): number {
+    const [r, g, b] = this.ambient;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const raw = (0.92 - lum) / 0.92;
+    return Math.max(0, Math.min(1, raw)) * 0.88;
+  }
+
+  /**
+   * Set (or clear) the per-biome ambient color bleed (Phase D). The tint is
+   * multiplied into the sky clock's ambient curve — e.g. violet-tinged light
+   * in the Veil-corrupted wastes. Pass null for untinted (naturalistic)
+   * biomes. Takes effect on the next frame.
+   */
+  setBiomeTint(tint: [number, number, number] | null): void {
+    this.biomeTint = tint;
+  }
+
+  /** Multiply a biome tint into an ambient sample (clamped for hex safety). */
+  private tint(ambient: [number, number, number]): [number, number, number] {
+    if (!this.biomeTint) return ambient;
+    const [tr, tg, tb] = this.biomeTint;
+    return [
+      Math.min(1, ambient[0] * tr),
+      Math.min(1, ambient[1] * tg),
+      Math.min(1, ambient[2] * tb),
+    ];
   }
 
   /** Current ambient color as a 0xRRGGBB number (HUD/debug reads). */

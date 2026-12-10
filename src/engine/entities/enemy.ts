@@ -181,6 +181,16 @@ export class Enemy {
   /** Per-instance aggression multiplier for deeper floors (set by CombatSystem). >1 shortens the strike cooldown and tightens pack separation, so deeper floors read as harsher. Defaults to neutral (1x). */
   private aggression = 1;
 
+  /** Floor-band aggression base (set by CombatSystem) — before night bias. */
+  private bandAggression = 1;
+
+  /**
+   * Night/hunt bias (Phase D schedule hook, set by CombatSystem from the sky
+   * clock's phase). >1 at night: monsters strike faster and hold tighter pack
+   * spacing, so darkness genuinely changes how fights feel.
+   */
+  private nightFactor = 1;
+
   /** Per-instance movement multiplier for deeper floors (set by CombatSystem). */
   public speedScale = 1;
 
@@ -367,8 +377,20 @@ export class Enemy {
     this.speedScale = Math.max(0, mult);
   }
 
-  /** Set this foe's aggression multiplier for its floor band (set by CombatSystem). */
+  /** Set this foe's floor-band aggression base (set by CombatSystem). */
   public setAggression(mult: number): void {
-    this.aggression = Math.max(0.5, mult); // clamp so a shallow floor never eases below neutral
+    this.bandAggression = Math.max(0.5, mult); // clamp so a shallow floor never eases below neutral
+    this.recomputeAggression();
+  }
+
+  /** Set this foe's night/hunt bias (Phase D: the sky clock drives it). */
+  public setNightFactor(mult: number): void {
+    this.nightFactor = Math.max(0.5, mult);
+    this.recomputeAggression();
+  }
+
+  /** Effective aggression = floor band × night bias, clamped at neutral. */
+  private recomputeAggression(): void {
+    this.aggression = Math.max(0.5, this.bandAggression * this.nightFactor);
   }
 }

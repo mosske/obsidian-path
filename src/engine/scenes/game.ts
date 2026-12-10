@@ -17,9 +17,10 @@ import {
   type ItemBonuses,
 } from "../gameState/stats";
 import { AudioManager } from "../systems/AudioManager";
-import { LightingSystem } from "../systems/LightingSystem";
+import { BIOME_AMBIENT_TINTS, LightingSystem, type DayPhase } from "../systems/LightingSystem";
 import { LightSourceRegistry } from "../systems/LightSourceRegistry";
 import { OcclusionSystem, OPEN_WORLD } from "../systems/OcclusionSystem";
+import { ShadowMaskSystem } from "../systems/ShadowMaskSystem";
 import { StatusEffectSystem } from "../systems/statusEffects";
 import { WardenManager } from "../gameState/wardens";
 import { Boss, BossDef } from "../entities/boss";
@@ -62,6 +63,8 @@ export class GameScene extends Phaser.Scene {
   private pointLights!: LightSourceRegistry;
   /** Light occlusion raycasting (Phase C). Open world today; towns plug in later. */
   private occlusion!: OcclusionSystem;
+  /** Shadow-mask darkness veil with light cut-outs (Phase D). */
+  private shadows!: ShadowMaskSystem;
   /** Debug overlay toggle (key O): draws each light's visibility polygon. */
   private _debugOcclusion = false;
   private _debugOcclusionGfx: Phaser.GameObjects.Graphics | null = null;
@@ -146,6 +149,25 @@ export class GameScene extends Phaser.Scene {
       }
     });
 
+    // Shadow-mask darkness veil (Lighting Phase D): a screen-space night
+    // overlay punched through by every registered light — soft gradient pools
+    // for visible lights, exact visibility-polygon cut-outs for occluded ones.
+    // Works on both renderers (RenderTexture.erase is WebGL/Canvas capable);
+    // it simply stays hidden while the sky is bright.
+    this.shadows = new ShadowMaskSystem(this, this.lighting, this.pointLights, this.occlusion);
+
+    // Phase D schedule hook: the sky clock's phase transitions drive the
+    // world's first living schedules. At night monsters hunt harder (strike
+    // cooldowns shorten, packs tighten) and the Veil glow swells after dusk;
+    // dawn and dusk sit in between. The same seam will later drive NPC
+    // routines, merchant camping cycles, and monster spawn tables.
+    this.lighting.onPhaseChange = (phase) => {
+      const nightMult =
+        phase === "night" ? 1.45 : phase === "dusk" || phase === "dawn" ? 1.15 : 1;
+      this.combat.setNightAggression(nightMult);
+      this.retintZoneGlow(this._lastBiome, phase);
+    };
+
     this.player = new Player(this, { x: 0, y: 0, speed: 160, effects: this.effects });
     await this.player.init({ x: size.w / 2, y: size.h / 2 });
     // The player is a world object: ambient light (and later equipment/torch
@@ -180,7 +202,7 @@ export class GameScene extends Phaser.Scene {
     // Veil-corrupted zones glow: a broad, soft light pool tinted by the biome
     // the player stands in, tracking them as they walk. Re-tinted on every
     // biome transition in update(); subtle enough to read as atmosphere.
-    this.retintZoneGlow(this.combat.biomeAt(this.player.x, this.player.y) ?? null);
+    this.retintZoneGlow(this.combat.biomeAt(this.player.x, this.player.y) ?? null, this.lighting.currentPhase);
     // Attach the starting weapon's light (if any) right away; update() keeps
     // this in sync across gear swaps.
     this.syncEquipmentLight();
@@ -361,6 +383,11 @@ export class GameScene extends Phaser.Scene {
     this.pointLights.update(delta);
     this.syncEquipmentLight();
 
+    // Shadow-mask veil (Phase D): the night darkness overlay, punched through
+    // by every registered light's cut-out (soft pool or occlusion silhouette).
+    // A cheap no-op while the sky is bright.
+    this.shadows.update();
+
     // Phase C debug overlay (key O): trace each light's visibility polygon so
     // the raycaster is inspectable now and provably correct when towns arrive.
     if (this._debugOcclusion) this.drawOcclusionDebug();
@@ -384,8 +411,13 @@ export class GameScene extends Phaser.Scene {
       this._lastBiome = biomeKey;
       this._lastBand = this.combat.depthBand;
       this.statusEffects?.onBiomeChange(biomeKey, this.combat.depthBand);
-      // The Veil-zone glow re-tints to the biome just entered (Phase B).
-      this.retintZoneGlow(biomeKey);
+      // The Veil-zone glow re-tints to the biome just entered (Phase B),
+      // and the whole world's ambient light takes on the biome's color
+      // bleed (Phase D): violet wastes, warm hollows, cold reach.
+      this.retintZoneGlow(biomeKey, this.lighting.currentPhase);
+      this.lighting.setBiomeTint(
+        biomeKey ? (BIOME_AMBIENT_TINTS[biomeKey] ?? null) : null,
+      );
     }
 
     // Reveal terrain beneath the player each frame.
@@ -458,19 +490,23 @@ export class GameScene extends Phaser.Scene {
    * Re-tint the Veil-corrupted zone glow for the biome just entered. The whole
    * current world is Veil-touched (obsidian wastes, ember hollows, frostreach),
    * so every biome carries a soft colored pool around the player: violet for
-   * the wastes, warm ember for the hollows, cold blue for the reach.
+   * the wastes, warm ember for the hollows, cold blue for the reach. The pool
+   * swells after dusk (Phase D: the sky clock's phase is passed in), so the
+   * Veil reads as stirring in the dark.
    */
-  private retintZoneGlow(biomeKey: string | null): void {
+  private retintZoneGlow(biomeKey: string | null, phase: DayPhase | null = null): void {
     const tints: Record<string, { color: number; radius: number; intensity: number }> = {
       obsidian: { color: 0x6a4fc0, radius: 300, intensity: 0.2 },
       ember: { color: 0xd94f3d, radius: 280, intensity: 0.18 },
       frost: { color: 0x6b9fd8, radius: 280, intensity: 0.18 },
     };
     const tint = (biomeKey && tints[biomeKey]) || tints.obsidian;
+    const phaseBoost =
+      phase === "night" ? 1.8 : phase === "dusk" || phase === "dawn" ? 1.25 : 1;
     this.pointLights.attach("zone:glow", {
       radius: tint.radius,
       color: tint.color,
-      intensity: tint.intensity,
+      intensity: tint.intensity * phaseBoost,
       follows: () => {
         const p = this.player?.worldPos;
         return p ? { x: p.x, y: p.y } : null;
