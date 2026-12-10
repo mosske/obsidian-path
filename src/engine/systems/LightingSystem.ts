@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 
 /** Named phase of the day/night cycle, exposed for future NPC/monster schedules. */
 export type DayPhase = "dawn" | "day" | "dusk" | "night";

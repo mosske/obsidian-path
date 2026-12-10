@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 import { Player } from "../entities/player";
 import { CombatSystem } from "../combat/combatSystem";
 import { SaveManager, SAVE_SLOTS, RunRecord, buildBuildSnapshot } from "../systems/saveManager";

@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 
 /**
  * Subtle intensity flicker for fire-like lights. Two out-of-phase sine waves

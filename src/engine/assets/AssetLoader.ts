@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 import type { Scene } from "phaser";
 import { SpriteManager, PLAYER_FRAME_KEYS, ENEMY_SPRITE_KEYS } from "./SpriteManager";
 

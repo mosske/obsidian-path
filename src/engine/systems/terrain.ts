@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 import { sampleHeight } from "./noise";
 import { getBiome, BIOMES, heightToBiome } from "./biomes";
 

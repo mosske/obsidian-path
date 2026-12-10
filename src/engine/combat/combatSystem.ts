@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 import type { Scene } from "phaser";
 import { Enemy, ENEMY_TYPES } from "../entities/enemy";
 import { Player } from "../entities/player";

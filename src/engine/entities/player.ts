@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 import { TouchInput } from "./TouchInput";
 import { EffectSystem } from "../combat/EffectSystem";
 import { SpriteManager, PLAYER_FRAME_KEYS } from "../assets/SpriteManager";

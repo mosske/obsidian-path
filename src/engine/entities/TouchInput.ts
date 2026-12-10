@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 
 /** Callbacks the touch layer drives on the game. */
 export interface TouchCallbacks {

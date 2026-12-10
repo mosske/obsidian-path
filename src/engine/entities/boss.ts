@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 import type { Scene } from "phaser";
 
 /** A Primal Warden boss — a stub skeleton the scene awakens via WardenManager. */

@@ -1,4 +1,4 @@
-import Phaser from "phaser";
+import * as Phaser from "phaser";
 import type { Scene } from "phaser";
 
 /** A fading dodge-ghosting trail point (world coords + remaining alpha). */
