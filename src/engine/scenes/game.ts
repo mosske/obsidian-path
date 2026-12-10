@@ -1,0 +1,423 @@
+import Phaser from "phaser";
+import { Player } from "../entities/player";
+import { TouchInput } from "../entities/TouchInput";
+import { TerrainSystem } from "../systems/terrain";
+import { CombatSystem } from "../combat/combatSystem";
+import { EffectSystem } from "../combat/EffectSystem";
+import { getInstance, GameManager, HudSnapshot } from "../gameState/gameManager";
+import { EQUIP_SLOTS, InventoryStore } from "../gameState/inventory";
+import { CharacterStore } from "../gameState/character";
+import {
+  dodgeCooldownMs,
+  meleeDamageBonus,
+  maxVitalityFromCon,
+  mergeBonuses,
+  speedMultiplier,
+  type ItemBonuses,
+} from "../gameState/stats";
+import { AudioManager } from "../systems/AudioManager";
+import { StatusEffectSystem } from "../systems/statusEffects";
+import { WardenManager } from "../gameState/wardens";
+import { Boss, BossDef } from "../entities/boss";
+import { STARTING_GEAR, ITEMS } from "../items/item";
+import type { ItemDef } from "../items/item";
+
+/**
+ * Fold every equipped item's bonuses into one ItemBonuses block (the shape the
+ * CharacterStore's stat pipeline consumes). Bags/pouches carry none, so this
+ * is safe across all six paper-doll slots.
+ */
+function equipmentBonuses(): ItemBonuses {
+  const inv = InventoryStore.getInstance();
+  const list: ItemBonuses[] = [];
+  for (const slot of EQUIP_SLOTS) {
+    const key = inv.equipped[slot];
+    if (!key) continue;
+    const def = inv.find(key);
+    if (def?.bonuses) list.push(def.bonuses);
+  }
+  return mergeBonuses(list);
+}
+
+/**
+ * Main gameplay scene.
+ *
+ * Wires the systems together: a Player entity (8-directional movement), an
+ * orthographic camera that follows it, a TerrainSystem painting noise-driven
+ * biome tiles each frame, and a CombatSystem spawning biome-tied enemies that
+ * chase and strike the player. On death the GameManager persists the run to a
+ * save slot, descends deeper, and respawns a fresh pack; the scene shows a
+ * "YOU DIED" beat and lets the player restart (click) or auto-descend.
+ */
+export class GameScene extends Phaser.Scene {
+  private terrain!: TerrainSystem;
+  private player!: Player;
+  private combat!: CombatSystem;
+  private effects!: EffectSystem;
+  private touch!: TouchInput;
+  private gameManager!: GameManager;
+  /** Death-beat overlay text (created in create()). */
+  private deathText!: Phaser.GameObjects.Text;
+  /** Chiptune SFX manager — enabled on the first user gesture, then stays on. */
+  private readonly audio = new AudioManager();
+  /** Biome-harshness status effects (Frost/Ember tick damage) + Warden boss driver. */
+  private statusEffects?: StatusEffectSystem;
+  private wardens!: WardenManager;
+  /** Active Primal Warden boss, if one is currently guarding the player's biome. */
+  private boss?: Boss;
+  /** Last item count seen, so we can fire a pickup sound when items are added. */
+  private _lastItemCount = -1;
+  /** Last biome key / depth band seen, so harshness re-evaluates on transitions. */
+  private _lastBiome: string | null = null;
+  private _lastBand = -1;
+
+  /** Viewport size, set once in create() and reused by the respawn callback. */
+  private viewW = 0;
+  private viewH = 0;
+  private readonly tile = 64;
+
+  constructor() {
+    super({ key: "Game" });
+  }
+
+  preload() {}
+
+  async create() {
+    this.add.text(400, 60, "The Obsidian Path", {
+      fontFamily: "monospace",
+      fontSize: "24px",
+      color: "#e7d9c7",
+    }).setOrigin(0.5);
+
+    // Centered viewport; dimensions are runtime-only in this sandbox's bundled
+    // types, so we read them once here and pass them to the systems.
+    const size = this.viewportSize();
+    this.viewW = size.w;
+    this.viewH = size.h;
+
+    // Transient feedback (shake/flash/sparks). Created first and shared by both
+    // the player and combat systems, so being struck fires onHit() here — which
+    // shakes THIS camera each frame via the same instance. Owns only intent; it
+    // is applied every frame in update().
+    this.effects = new EffectSystem(this);
+
+    this.player = new Player(this, { x: 0, y: 0, speed: 160, effects: this.effects });
+    await this.player.init({ x: size.w / 2, y: size.h / 2 });
+
+    this.terrain = new TerrainSystem(size.w, size.h);
+    this.terrain.create();
+
+    // Drive the combat loop every frame (enemy chase/strike/reap/loot). Fires a
+    // "hit" flourish when an enemy dies via the onKill callback below.
+    this.combat = new CombatSystem(this, this.player, this.effects, () => {
+      if (this.audio.enabled) this.audio.onSfx("hit");
+    });
+    // XP is banked by the combat system on every kill; a level-up fires this
+    // flourish (the XP itself needs no scene-side handling).
+    this.combat.onLevelUp = (levels) => this.levelUpFeedback(levels);
+    await this.combat.spawnNearPlayer();
+
+    // Biome-harshness effects (Frost/Ember tick damage regardless of hit-stop) and
+    // the Primal Warden driver. The warden fires onAwaken() once its biome's depth
+    // threshold is reached; spawnWarden() turns that into a Boss at the player's spot.
+    // Biome-harshness effects (Frost/Ember tick damage regardless of hit-stop). The
+    // system only ever calls Player.takeDamage() and reports transitions via the sfx.
+    this.statusEffects = new StatusEffectSystem(
+      (amount) => this.player?.takeDamage(amount),
+      () => {
+        if (this.audio.enabled) this.audio.onSfx("harshness");
+      },
+    );
+    this.wardens = new WardenManager();
+    // A Primal Warden guards each harsh biome; awaken it once its depth threshold is hit.
+    this.wardens.setOnAwaken(() => {
+      if (!this.boss) this.spawnWarden(this.combat.biomeAt(this.player.x, this.player.y) ?? null);
+    });
+
+    // Inventory singleton — bind the LIVE player object (not a snapshot copy)
+    // so consumable healing writes straight through to its vitality fields,
+    // and wire the use hook: temporary buffs ride the CharacterStore (so they
+    // fold into the same stat pipeline as equipment bonuses) and heals fire a
+    // floating flourish.
+    const inv = InventoryStore.getInstance();
+    inv.setPlayerRef(this.player);
+    inv.onUseConsumable = (item) => {
+      const char = CharacterStore.getInstance();
+      char.applyBuff(item.effect?.buff);
+      const heal = item.effect?.heal ?? 0;
+      if (heal > 0) this.healFeedback(heal);
+    };
+
+    // Character sheet wiring. Stats drive combat feel — melee damage, movement
+    // speed, and dodge cooldown are read live from the store on every call (the
+    // player holds only the reader, never the store). CON sets max vitality;
+    // appearance edits re-bake the sprite so the hero in-world matches the doll.
+    const char = CharacterStore.getInstance();
+    this.player.setStatModifiers(() => {
+      const t = char.totalStats(equipmentBonuses());
+      return {
+        damageBonus: meleeDamageBonus(t.derived.meleePower),
+        speedMult: speedMultiplier(t.base.dex),
+        dodgeCooldownMs: dodgeCooldownMs(t.base.dex),
+      };
+    });
+    this.refreshCharacterVitality();
+    // Bootstrap the role's starting kit once (items are deduped by key, so a
+    // re-entry after reload simply re-grants the same gear — never duplicates).
+    this.grantStartingGear();
+    const unsubChar = char.onChange(() => {
+      this.refreshCharacterVitality();
+      void this.player.setAppearance(char.currentAppearance);
+      // Creation can happen AFTER the scene boots (first-launch overlay), so
+      // re-run the bootstrap here too. It is idempotent: items dedupe by key
+      // and equipping only fills empty slots.
+      this.grantStartingGear();
+    });
+    void this.player.setAppearance(char.currentAppearance);
+    this.events.on("destroy", unsubChar);
+
+    // Equip-aware visuals: feed the player a live reader of its weapon/armor so an
+    // equippable item widens the attack arc and nudges movement speed without this
+    // entity importing the inventory singleton. Reads the store's equipped slots on
+    // each call, mapping slot keys back to their owned ItemDef templates.
+    this.player.setEquipmentProvider(() => {
+      const inv = InventoryStore.getInstance();
+      return {
+        weapon: inv.equipped.weapon ? inv.find(inv.equipped.weapon) : undefined,
+        armor: inv.equipped.armor ? inv.find(inv.equipped.armor) : undefined,
+      };
+    });
+
+    // On-screen touch controls: a virtual joystick (bottom-left) plus three
+    // action buttons (right). Decoupled from movement so keyboard and touch
+    // coexist on desktop; only touch drives input on mobile. Anchors auto-scale
+    // to the viewport, so they never clip across portrait/landscape phones.
+    this.touch = new TouchInput(
+      {
+        joystick: { x: 0, y: 0, radius: 64 },
+        buttons: {
+          attack: { x: 0, y: 0 },
+          dodge: { x: 0, y: 0 },
+          inventory: { x: 0, y: 0 },
+        },
+      },
+      {
+        move: (v) => this.player.setTouchDir(v),
+        // Play the swing/roll flourish only when the action actually resolves.
+        attack: () => { if (this.player.attack()) this.audio.onSfx("attack"); },
+        dodge: () => { if (this.player.dodge()) this.audio.onSfx("dodge"); },
+        // Opening the panel is a React UI concern, so signal it via a decoupled
+        // event; page.tsx listens and flips its local open-state. Saving still
+        // works from the panel's Save button (engine-owned).
+        inventory: () => window.dispatchEvent(new CustomEvent("obsidian-inventory-toggle")),
+      }
+    );
+    this.touch.bind(this); // attach pointer listeners to THIS scene
+
+    // The scene owns respawn positioning (it knows the viewport); everything
+    // else — persistence, descend-deeper, pack re-spawn — lives in GameManager.
+    const margin = 64;
+    const onRespawn = (): { x: number; y: number } => {
+      let x = 0;
+      let y = 0;
+      for (let tries = 0; tries < 16 && Math.hypot(x - this.player.x, y - this.player.y) < this.tile * 0.5 + margin; tries++) {
+        x = (Math.random() * 2 - 1) * (size.w / 2 - margin);
+        y = (Math.random() * 2 - 1) * (size.h / 2 - margin);
+      }
+      return { x: Math.round(x), y: Math.round(y) };
+    };
+
+    // Use the shared singleton so the React HUD can poll live state.
+    this.gameManager = getInstance();
+    // Pass the run's inventory reader so recordDeath() can snapshot the build.
+    this.gameManager.bind(this.player, this.combat, onRespawn, InventoryStore.getInstance());
+
+    // Restart the run on a click (e.g. clicking "YOU DIED").
+    this.input.on("pointerdown", () => {
+      void this.gameManager.respawn();
+    });
+
+    // Death beat overlay: shown while the player is dead, hidden once respawned.
+    this.deathText = this.add.text(0, 0, "YOU DIED", {
+      fontFamily: "monospace",
+      fontSize: "40px",
+      color: "#d94f3d",
+      align: "center",
+    }).setOrigin(0.5).setDepth(20);
+
+    // Tear down the feedback system when this scene is destroyed.
+    this.events.on("destroy", () => this.effects.destroy());
+  }
+
+  update(_time: number, delta: number): void {
+    // Move the player first — enemies resolve their chase direction from the
+    // player's live position each frame, so it must advance before combat runs.
+    // Skipped during a hit-stop window (see isFrozen) so impacts read as weight:
+    // movement and strikes freeze for 45–100ms while shake/flash still decay.
+    if (!this.effects.isFrozen()) {
+      // Advance the combat loop first — enemies chase/strike/reap/loot from here,
+      // and enemy strikes apply contact damage to the player. Runs before the
+      // player's own update so a swing can land on foes at their live positions.
+      this.combat.update(delta / 1000);
+      this.player.update(delta / 1000);
+      this.gameManager.update(delta / 1000);
+
+      // Play a pickup flourish when the inventory gains items (kill drops, etc.).
+      const inv = InventoryStore.getInstance();
+      if (inv.items.length > this._lastItemCount) {
+        this._lastItemCount = inv.items.length;
+        if (this.audio.enabled) this.audio.onSfx("pickup");
+      }
+    }
+
+    // Recompute joystick/button anchors from the live viewport every frame so
+    // touch controls stay on-screen across rotation/resize (RESIZE scale mode).
+    if (this.touch) this.touch.resize(this.touch.options);
+
+    // Decay shake + fade flash overlay each frame.
+    const now = (this.scene as unknown as { time?: { now: number } }).time?.now ?? 0;
+    this.effects.update(now, delta / 1000);
+
+    // Biome-harshness effects tick regardless of hit-stop, so Frost/Ember damage
+    // keeps landing while the player is stunned or recovering.
+    this.statusEffects?.update(delta / 1000);
+
+    // Smooth camera follow toward the sprite's world position (top-down view),
+    // nudged by screen shake so impacts read as physical feedback.
+    const cam = this.cameras.main as unknown as { x: number; y: number };
+    const p = this.player.worldPos;
+    cam.x += (p.x + this.effects.shakeX - cam.x) * 0.1;
+    cam.y += (p.y + this.effects.shakeY - cam.y) * 0.1;
+
+    // Re-check each harsh biome's Warden threshold every frame; a deeper descent inside
+    // a Frost/Ember band awakens its guarding boss exactly once (via setOnAwaken).
+    const biomeKey = this.combat.biomeAt(p.x, p.y) ?? null;
+    this.wardens.onDepthReached(biomeKey, this.combat.depthBand);
+
+    // Harshness (Frost/Ember tick damage) re-evaluates on biome OR depth-band
+    // transitions; the system itself decides whether severity changed silently
+    // (deeper = bites harder) or the source changed (entry flourish).
+    if (biomeKey !== this._lastBiome || this.combat.depthBand !== this._lastBand) {
+      this._lastBiome = biomeKey;
+      this._lastBand = this.combat.depthBand;
+      this.statusEffects?.onBiomeChange(biomeKey, this.combat.depthBand);
+    }
+
+    // Reveal terrain beneath the player each frame.
+    this.terrain.renderBiomeTiles(p.x, p.y);
+
+    // Toggle the death overlay: refresh its floor readout and show while dead,
+    // hide once respawned.
+    if (this.deathText) {
+      this.deathText.setText("YOU DIED\nFloor " + this.gameManager.floor);
+      this.deathText.setAlpha(this.gameManager.isGameOver ? 1 : 0);
+    }
+  }
+
+  /** Spawn a Primal Warden boss at the player's position for its guarding biome. */
+  private async spawnWarden(biomeKey: string | null): Promise<void> {
+    const w = this.wardens.wardenFor(biomeKey);
+    if (!w) return;
+    // Stub stats — replace with per-warden tuning once visuals/attacks are fleshed out.
+    const def: BossDef = { maxVitality: 200, damage: 34, name: w.name };
+    this.boss = new Boss(this, def);
+    await this.boss.init({ x: this.player.x, y: this.player.y });
+    // Contact damage + flourish when the Warden strikes.
+    this.boss.setAttackCallback(() => {
+      if (this.player) this.player.takeDamage(def.damage);
+      if (this.audio.enabled) this.audio.onSfx("boss_hit");
+    });
+    this.boss.setTarget(this.player);
+    // Claim the fragment + fire a flourish when it falls. Capture coords up front:
+    // `this.boss` may be reassigned/undefined by the time the callback fires.
+    const bx = this.boss.x;
+    const by = this.boss.y - 60;
+    this.boss.setOnDeath(() => {
+      const t = this.add.text(bx, by, "OBSIDIAN FRAGMENT", {
+        fontFamily: "monospace",
+        color: "#ffd166",
+        fontSize: "24px",
+      }).setOrigin(0.5).setDepth(6);
+      if (this.audio.enabled) this.audio.onSfx("fragment");
+    });
+  }
+
+  /** Floating "+n" flourish at the player for a consumable use. */
+  private healFeedback(amount: number): void {
+    if (!this.player || amount <= 0) return;
+    const t = this.add.text(this.player.x, this.player.y - 24, `+${amount}`, {
+      fontFamily: "monospace",
+      fontSize: "30px",
+      color: "#3fb950",
+    }).setOrigin(0.5).setDepth(12);
+    t.setAlpha(1);
+    this.tweens.add({ targets: t, y: this.player.y - 48, alpha: 0, duration: 600, onComplete: () => t.destroy() });
+  }
+
+  /** Floating "LEVEL UP" flourish (gold) when a kill's XP crosses a threshold. */
+  private levelUpFeedback(levels: number): void {
+    if (!this.player) return;
+    const t = this.add.text(
+      this.player.x,
+      this.player.y - 32,
+      levels > 1 ? `LEVEL UP ×${levels}` : "LEVEL UP!",
+      { fontFamily: "monospace", fontSize: "22px", color: "#ffd166" },
+    ).setOrigin(0.5).setDepth(12);
+    this.tweens.add({ targets: t, y: this.player.y - 64, alpha: 0, duration: 900, onComplete: () => t.destroy() });
+    if (this.audio.enabled) this.audio.onSfx("fragment"); // reuse the reward chime
+  }
+
+  /**
+   * Recompute max vitality from the character's total CON (base + gear + buffs)
+   * and reconcile current vitality: growing hearts also restores them, while
+   * shrinking clamps current down so the bar never overfills.
+   */
+  private refreshCharacterVitality(): void {
+    if (!this.player) return;
+    const t = CharacterStore.getInstance().totalStats(equipmentBonuses());
+    const max = maxVitalityFromCon(t.base.con);
+    if (max === this.player.maxVitality) return;
+    const delta = max - this.player.maxVitality;
+    this.player.maxVitality = max;
+    this.player.currentVitality =
+      delta > 0 ? Math.min(max, this.player.currentVitality + delta) : Math.min(this.player.currentVitality, max);
+  }
+
+  /**
+   * Grant the created character's role starting kit (once). Items are deduped
+   * by key in the store, so re-running this after a reload re-grants the same
+   * gear without duplicating it; equipping only fills empty slots.
+   */
+  private grantStartingGear(): void {
+    const char = CharacterStore.getInstance();
+    const view = char.view;
+    if (view.needsCreation || !view.role) return;
+    const inv = InventoryStore.getInstance();
+    const keys = STARTING_GEAR[view.role];
+    if (!keys || !keys.length) return;
+    let added = false;
+    for (const key of keys) {
+      const def = ITEMS[key];
+      if (!def) continue;
+      if (inv.addItem({ ...def })) added = true;
+      // Auto-equip the first weapon/armor/helm found into a free slot.
+      if (def.kind === "weapon" || def.kind === "armor" || def.kind === "helm") {
+        if (inv.equipped[def.kind] === null) inv.equip(def.kind, def.key);
+      }
+    }
+    if (added) this.refreshCharacterVitality();
+  }
+
+  /** Viewport size (runtime-only in this sandbox's bundled types). */
+  private viewportSize(): { w: number; h: number } {
+    return {
+      w: (this.scale.width as unknown as number),
+      h: (this.scale.height as unknown as number),
+    };
+  }
+
+  /** Current HUD-relevant state, for the React overlay to poll. */
+  get hud(): HudSnapshot {
+    return this.gameManager.snapshot();
+  }
+}

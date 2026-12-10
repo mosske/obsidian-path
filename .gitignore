@@ -1,0 +1,28 @@
+# dependencies
+/node_modules
+
+# next.js
+/.next/
+/out/
+
+# production
+/build/
+
+# misc
+.DS_Store
+*.pem
+
+# debug
+npm-debug.log*
+
+# coverage
+coverage/
+
+# editor / os
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# typescript incremental
+*.tsbuildinfo
+next-env.d.ts
