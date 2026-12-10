@@ -19,6 +19,7 @@ import {
 import { AudioManager } from "../systems/AudioManager";
 import { LightingSystem } from "../systems/LightingSystem";
 import { LightSourceRegistry } from "../systems/LightSourceRegistry";
+import { OcclusionSystem, OPEN_WORLD } from "../systems/OcclusionSystem";
 import { StatusEffectSystem } from "../systems/statusEffects";
 import { WardenManager } from "../gameState/wardens";
 import { Boss, BossDef } from "../entities/boss";
@@ -59,6 +60,11 @@ export class GameScene extends Phaser.Scene {
   private lighting!: LightingSystem;
   /** Dynamic point lights: equipment glows, enemy eyes, Veil-zone pools (Phase B). */
   private pointLights!: LightSourceRegistry;
+  /** Light occlusion raycasting (Phase C). Open world today; towns plug in later. */
+  private occlusion!: OcclusionSystem;
+  /** Debug overlay toggle (key O): draws each light's visibility polygon. */
+  private _debugOcclusion = false;
+  private _debugOcclusionGfx: Phaser.GameObjects.Graphics | null = null;
   /** Last weapon key whose light we attached — gear swaps re-evaluate against it. */
   private _lightWeaponKey: string | null = null;
   private player!: Player;
@@ -120,6 +126,25 @@ export class GameScene extends Phaser.Scene {
     // Point-light registry (Lighting Phase B). Inherits the pipeline's live
     // state from LightingSystem: on Canvas renderers it keeps bookkeeping only.
     this.pointLights = new LightSourceRegistry(this, this.lighting.active);
+
+    // Light occlusion (Lighting Phase C): raycast visibility against world
+    // solidity. The open world occludes nothing (OPEN_WORLD), so every light
+    // stays fully visible today — the machinery is live and the seam is ready:
+    // towns/interiors swap in a SolidityProvider and walls start blocking
+    // light with zero changes elsewhere. The hook scales each source's
+    // intensity by its visible fraction (a torch behind a wall reads dimmer).
+    this.occlusion = new OcclusionSystem(OPEN_WORLD);
+    this.pointLights.setOcclusionScale((key, x, y, radius) =>
+      this.occlusion.intensityScale(key, x, y, radius),
+    );
+    // Debug overlay (key O): outlines each light's visibility polygon, so the
+    // raycaster is verifiable now and will prove out when interiors arrive.
+    this.input.keyboard?.on("keydown-O", () => {
+      this._debugOcclusion = !this._debugOcclusion;
+      if (!this._debugOcclusion) {
+        this._debugOcclusionGfx?.clear();
+      }
+    });
 
     this.player = new Player(this, { x: 0, y: 0, speed: 160, effects: this.effects });
     await this.player.init({ x: size.w / 2, y: size.h / 2 });
@@ -336,6 +361,10 @@ export class GameScene extends Phaser.Scene {
     this.pointLights.update(delta);
     this.syncEquipmentLight();
 
+    // Phase C debug overlay (key O): trace each light's visibility polygon so
+    // the raycaster is inspectable now and provably correct when towns arrive.
+    if (this._debugOcclusion) this.drawOcclusionDebug();
+
     // Smooth camera follow toward the sprite's world position (top-down view),
     // nudged by screen shake so impacts read as physical feedback.
     const cam = this.cameras.main as unknown as { x: number; y: number };
@@ -391,6 +420,9 @@ export class GameScene extends Phaser.Scene {
   /** Detach an enemy's eye-light (fired on death AND on pack clear). */
   private detachEnemyLights(enemy: Enemy): void {
     this.pointLights.detach(`enemy:${enemy.id}`);
+    // Enemy ids are monotonically increasing — drop the raycast cache entry
+    // too so a long run doesn't accumulate stale per-enemy results.
+    this.occlusion?.invalidate(`enemy:${enemy.id}`);
   }
 
   /**
@@ -443,6 +475,44 @@ export class GameScene extends Phaser.Scene {
         const p = this.player?.worldPos;
         return p ? { x: p.x, y: p.y } : null;
       },
+    });
+  }
+
+  /**
+   * Phase C debug overlay: outline every registered light's visibility
+   * polygon (the raycast silhouette against world solidity). Blocked lights
+   * show a cut-out shape; fully visible ones show a plain circle. Toggled
+   * with the O key — never enabled in normal play.
+   */
+  private drawOcclusionDebug(): void {
+    if (!this._debugOcclusionGfx) {
+      this._debugOcclusionGfx = this.add
+        .graphics()
+        .setDepth(50)
+        .setScrollFactor(1); // world-space overlay; camera moves with it
+    }
+    const g = this._debugOcclusionGfx;
+    g.clear();
+    g.lineStyle(1, 0x7dd3fc, 0.8); // frost-blue trace — readable on any biome
+
+    this.pointLights.forEachSource((key, x, y, radius) => {
+      const vis = this.occlusion.compute(key, x, y, radius);
+      if (vis.polygon.length > 0) {
+        // Occluded: stroke the visibility polygon (light silhouette).
+        g.beginPath();
+        g.moveTo(vis.polygon[0].x, vis.polygon[0].y);
+        for (let i = 1; i < vis.polygon.length; i++) {
+          g.lineTo(vis.polygon[i].x, vis.polygon[i].y);
+        }
+        g.closePath();
+        g.strokePath();
+      } else {
+        // Fully visible: plain reach circle.
+        g.strokeCircle(x, y, radius);
+      }
+      // Small center dot so the light origin is unmistakable.
+      g.fillStyle(0x7dd3fc, 0.9);
+      g.fillCircle(x, y, 2);
     });
   }
 

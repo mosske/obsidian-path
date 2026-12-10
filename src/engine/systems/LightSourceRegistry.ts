@@ -70,9 +70,26 @@ export class LightSourceRegistry {
   /** Accumulated seconds for flicker math (monotonic, wraps harmlessly). */
   private elapsed = 0;
 
+  /**
+   * Optional light-occlusion hook (Lighting Phase C): given a source key and
+   * its live position/radius, return a 0..1 intensity scale — 1 when fully
+   * visible, lower when walls/doors block it. Set by the scene once an
+   * OcclusionSystem exists; while unset every light renders unoccluded.
+   */
+  private occlusionScale:
+    | ((key: string, x: number, y: number, radius: number) => number)
+    | null = null;
+
   constructor(scene: Phaser.Scene, active: boolean) {
     this.scene = scene;
     this.active = active;
+  }
+
+  /** Install the occlusion hook (Phase C). Pass null to disable. */
+  setOcclusionScale(
+    scale: ((key: string, x: number, y: number, radius: number) => number) | null,
+  ): void {
+    this.occlusionScale = scale;
   }
 
   /** True only when point lights actually render this session (WebGL). */
@@ -123,14 +140,16 @@ export class LightSourceRegistry {
 
   /**
    * Advance all lights by `deltaMs`: entity-following sources reposition to
-   * their live owner, and flickering sources get their intensity modulated.
+   * their live owner, flickering sources get their intensity modulated, and —
+   * when an occlusion hook is installed — every source's intensity is scaled
+   * by how unoccluded it is (Phase C: a torch behind a wall reads dimmer).
    * Cheap enough to run every frame (a handful of sources at most).
    */
   update(deltaMs: number): void {
     if (this.managed.size === 0) return;
     this.elapsed += deltaMs / 1000;
 
-    for (const { source, light, phase } of this.managed.values()) {
+    for (const [key, { source, light, phase }] of this.managed.entries()) {
       if (!light) continue; // Canvas fallback: nothing to reposition.
 
       // Position: live owner wins; a null follows() parks the light in place
@@ -141,15 +160,38 @@ export class LightSourceRegistry {
         light.y = pos.y;
       }
 
+      // Occlusion (Phase C): scale by the source's visible fraction. With no
+      // hook installed (or an open world) this is always 1 — a no-op.
+      const base = source.intensity ?? 1;
+      let scale = 1;
+      if (this.occlusionScale) {
+        scale = this.occlusionScale(key, light.x, light.y, source.radius);
+      }
+
       // Flicker: two sines at incommensurate rates + a per-source phase offset.
       const f = source.flicker;
       if (f) {
-        const base = source.intensity ?? 1;
         const wobble =
           Math.sin(this.elapsed * f.speed + phase) * 0.6 +
           Math.sin(this.elapsed * f.speed * 2.7 + phase * 1.7) * 0.4;
-        light.intensity = base * (1 + f.amplitude * wobble);
+        light.intensity = base * (1 + f.amplitude * wobble) * scale;
+      } else {
+        light.intensity = base * scale;
       }
+    }
+  }
+
+  /**
+   * Iterate every registered source with its CURRENT live position — used by
+   * the Phase C debug overlay to draw visibility polygons. `resolve()` returns
+   * null for sources whose owner is mid-bake (skip those).
+   */
+  forEachSource(
+    cb: (key: string, x: number, y: number, radius: number) => void,
+  ): void {
+    for (const [key, { source, light }] of this.managed.entries()) {
+      if (!light) continue; // Canvas fallback has no live light object.
+      cb(key, light.x, light.y, source.radius);
     }
   }
 }
