@@ -44,12 +44,37 @@ Male/Female choice at start (FIXED thereafter) + swappable visuals (hair, face, 
 - **Transport** (player design): NPC sellers of horses, boats, carriages (2-horse). Bought transport spawns near the player where space allows — EXCEPT boats/skiffs require proximity to water. Ships/galleys always persist where last docked; may be docked at a port and collected from any other port.
 - **Magical House module** (player design): a transportable house stored in a **jewelled egg**; deployed anywhere there is flat room (transparent ghost outline — green = valid, red = obstructed; Deploy button greyed until green, or Cancel). Recall pulls it back into the egg; NPCs inside are left standing on the empty plot. Deploying elsewhere while deployed elsewhere vanishes the old spot (auto-recall). Interiors fully customisable: rooms for resting, storage (crates/boxes/bags); furniture purchased from vendors; a town Contractor allows expansions (upwards or downwards/basements). Starting house is modest and grows with upgrades. Wall/wallpaper colors, patterns, and further color choices for a pleasing aesthetic. Friendly NPCs may visit/drop off gifts; serfs/followers may enter. Housing is a player-driven long-term project layer.
 
-## 2d. Dynamic Lighting (design spec — future phases, approved order A→C→B→D)
-- No lighting exists today (flat ambient, day and night alike). Plan: Phaser native Light2D pipeline + custom occlusion.
-- **Phase A** — light pipeline + day/night ambient cycle (the sky clock; also drives NPC/monster schedules).
+## 2d. Dynamic Lighting (approved order A→C→B→D)
+- Plan: Phaser native Light2D pipeline + custom occlusion.
+- [x] **Phase A — DONE** (`systems/LightingSystem.ts`): SkyClock + ambient controller on Phaser's native Light2D pipeline. 4-min in-game day; keyframed ambient curve (warm dawn → full noon → ember dusk → cool night at a 42% readability floor). Only world objects routed through `lightify()` are lit (terrain tiles via `terrain.tilePipeline`, player + enemies via `combat.onSpawn`); HUD chrome/overlays/text stay on the default pipeline — crisp at every hour. WebGL-only with graceful Canvas degradation (clock keeps ticking, world renders unlit). `onPhaseChange(phase, t)` is the schedule hook for future NPC/monster routines. Verified shader math in bundled Phaser source: `output = texture × tint × (ambient + point lights)` — ambient-only works on sprites with no normal map.
 - **Phase C** — occlusion raycasting: lights blocked by walls/doors (terrain solidity is already known).
 - **Phase B** — light-source registry: torches, campfires, street lamps, fireplaces, window light shafts (small pool just outside), glowing plants/potions/worms, monster eyes, ghosts, magical/fire attacks; equipment-derived player light (fire-swords, staffs, wands) from the paper-doll equipment; flicker; lights affect surrounding color (additive tint).
 - **Phase D** — integration hooks: window shafts, color-bleed tuning, schedule wiring.
+
+## 2e. Quests, Maps & Living World Evolution (design spec — future phases)
+
+**Quest Log** (player design):
+- Trackable quest log UI: multi-stage quests shown as checkpoint/sub-quest lists with completed vs pending state. Default view = current/pending quests.
+- Players can **drop quests** from the log; if the NPC still promotes the same quest, it can be re-taken.
+- **Quest types** (player design): the majority of quests are **one-time** — solve an issue or help an NPC for XP + rewards. A minority are **repeatable** (same quest, re-takeable after completion), and some are **repeatable with variation** — the same quest skeleton rolls with small differences each time: a different collection item, a different beast/monster to slay, or a different quest area. Variation should feel like a fresh errand, not a copy-paste.
+- **One active quest at a time** (selected from the log). The active quest appears on the HUD; its target area is **highlighted on the mini map and large map**. If the quest area is off-screen, **guide icons on the map edge** point the player in the right direction. Unexplored map areas render dark, but the quest area marker **still shows over the dark/undiscovered region**.
+
+**Maps** (player design):
+- Purchasable from select vendors; buying a map **automatically reveals** those areas on mini + large map. Vendors typically sell maps of their **local area** only.
+- Some NPCs sell **quest-area maps** as a sub-quest pickup within a multi-stage quest.
+- Large map supports **zoom** (pinch on mobile/tablet, scroll wheel on PC).
+- **Dynamic world maps**: the world changes over time and the map reflects it — a cave/dungeon may appear in a mountain, an orc camp may set up near a human town (player may attack it or take a town quest — which auto-appears if monsters threaten town borders), towns may expand or build defence walls.
+
+**Living-world evolution** (player design, builds on §2c):
+- **Travelling merchants**: set up temporary shops just outside villages/towns/cities, camp there 3–5 days, then move on. May hire the player for a security quest until they relocate.
+- Progressive biome/area evolution keeps every region changing and challenging. Ideas will keep growing.
+
+**Architecture notes for later implementation:**
+- Quest model: data-driven quest defs (stages, triggers, rewards, quest-giver NPC id). Progress driven by engine events (kills, pickups, dialogue, map reveals) via a `QuestSystem` mirroring the existing decoupled-system pattern.
+- Quest-type support for the taxonomy above: `repeatable?: boolean` on the def, and for variation quests a `variants` list (or a stage template with parameter slots — target item/monster/area rolled at take-time). The rolled variation is stored on the in-progress quest instance so the log, map marker, and guide icons track the *rolled* target, not the template. Re-taking a dropped/finished quest re-rolls the variation.
+- Map rendering needs a persistent world/fog-of-war layer (the terrain renderer is currently per-frame around the player; a saved minimap canvas + fog mask is the natural home for reveal-by-purchase, dark-unexplored regions, and quest markers).
+- Dynamic events (cave appears, orc camp) tie into the world-sim event layer from §2c and mutate both the world content and the saved map.
+- Charisma (stats.ts) already exists as the attribute for parley/friendly-monster/reward rolls the user tied to quest interactions.
 
 ## 3. Core Mechanics (implemented)
 - **Step 1 — Player & input** (`entities/player.ts`): asset-free procedural sprite, 8-dir WASD+arrow movement via Phaser's active-keyboard API; orthographic camera follows the player each frame.
@@ -101,7 +126,8 @@ the-obsidian-path/
     │   └── gameState/    # run state, persistence wiring, inventory store
     │       ├── gameManager.ts  # owns floor/vitality/alive; death→descend→respawn; multi-slot saves
     │       └── inventory.ts    # singleton InventoryStore: owned templates + equip slots + consumables (live view)
-    │   └── systems/      # noise → biome terrain rendering + save manager
+    │   └── systems/      # noise → biome terrain rendering + save manager + lighting
+    │       ├── LightingSystem.ts # SkyClock + ambient day/night controller (Light2D, Phase A)
     │       ├── noise.ts        # simplex-noise wrapper (sampleHeight fn)
     │       ├── biomes.ts       # BiomeDef table + getBiome()/heightToBiome()
     │       ├── terrain.ts      # TerrainSystem: paints biome tiles around player each frame
@@ -143,7 +169,8 @@ the-obsidian-path/
 - [x] **AESTHETIC PIVOT (player-confirmed)** — world becomes naturalistic per-biome (Tibia top-down, 32×32); obsidian/black-glass demoted to frame (menus/intro/HUD) + Veil-corrupted zones. Pillars, character model, paper doll, world-sim spec, and Charisma all recorded in §2/§2b/§2c.
 - [x] **CHARISMA added as 5th base attribute** (`gameState/stats.ts`): `chr` in `BaseStats`/`BASE_STATS`/merge helpers/`BASE_STAT_KEYS`; role spreads rebalanced to sum 25; new `merchantDiscount(chr)` (−1%/pt over baseline, cap 25%) and `charismaCheck(chr, dc)` (d20 + ±1/2pts modifier) helpers for commerce/parley/charm/serf/friendly-monster/mini-boss-quest rolls. Charm spells & serf-followers are Phase 2+ hooks.
 - [x] **World-sim + lighting + housing/transport design recorded** (§2c/§2d): living-world occurrences (guard/monster skirmishes, tribal war, animal hunting, racial habitats), transport rules (spawn-near vs dock-persisted), the magical House module (jewelled egg, ghost-outline deploy, expandable/customisable interior), and the approved lighting order A→C→B→D.
-- [ ] **Character build (Phase 1, in progress)** — stats.ts done; character.ts rewrite (name/role/gold/XP/points/spells/recipes), characterStore, CharacterSheet + paper-doll UI, creation flow, consumable-buff path, and three discovered bugs (`inventory.find()` self-recursion, `useConsumable` heal-gate, `player.ts` always-true cooldown checks).
+- [x] **Character build (Phase 1) — COMPLETE** (commit `d0894aa`, pushed to `mosske/obsidian-path`): stats.ts (5 stats incl. Charisma, derived abilities, roles, XP math), character.ts (CharacterStore: name/sex-lock/appearance/role/gold/XP/points/spells/recipes/active buffs), `Doll.tsx` paper-doll renderer, `CharacterSheet.tsx` panel, `CharacterCreation.tsx` overlay, consumable-buff path via `onUseConsumable` hook, and all discovered bugs fixed (`inventory.find()` self-recursion, `useConsumable` heal-gate, `player.ts` always-true cooldown checks, `statusEffects` dropped-tick accumulator, `saveManager` load/saveRun slot writes, `InventoryPanel.cycleEquip` re-equip bug). Full-repo typecheck clean (React shim).
+- [x] **LIGHTING PHASE A — COMPLETE**: `LightingSystem.ts` (SkyClock + keyframed ambient curve on Phaser Light2D) wired into `game.ts`; terrain tiles lit via new `terrain.tilePipeline` hook (applied at per-frame tile generation); player + enemies lit via new `spriteObject` accessors and `combat.onSpawn` hook; HUD/overlays/title text deliberately unlit for night readability. Graceful Canvas fallback (clock ticks, world unlit). Engine + full-repo typechecks clean. Boss stub remains text-only/unlit until its visuals land.
 
 ## 7. Open Questions / Decisions Needed
 1. **Tech stack** — RESOLVED: Next.js 15 App Router + TS + Phaser 3.80 + Tailwind CSS (PWA). ✅

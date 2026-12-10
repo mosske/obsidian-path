@@ -671,6 +671,15 @@ export class Player {
   public get worldPos(): Phaser.Math.Vector2 {
     return new Phaser.Math.Vector2(this.x, this.y);
   }
+
+  /**
+   * The live Phaser sprite, or null until init() has baked frames. Exposed
+   * read-only for rendering hooks (e.g. routing the sprite through the
+   * Light2D pipeline); gameplay code must use the entity's own fields.
+   */
+  public get spriteObject(): Phaser.GameObjects.Sprite | null {
+    return this.sprite ?? null;
+  }
 }
 
 /** True if a physical key is currently held (safe when no keyboard exists yet). */

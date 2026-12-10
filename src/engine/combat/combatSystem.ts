@@ -68,6 +68,13 @@ export class CombatSystem {
    */
   public onLevelUp?: (levelsGained: number) => void;
 
+  /**
+   * Optional spawn callback (scene-owned): fired right after a fresh enemy is
+   * fully initialized, before it joins the pack. The scene uses it to route
+   * new foes through the Light2D pipeline so they join the lit world.
+   */
+  public onSpawn?: (enemy: Enemy) => void;
+
   constructor(
     private readonly scene: Scene,
     private readonly player: Player,
@@ -188,6 +195,7 @@ export class CombatSystem {
     // Deeper floors make the same foe move faster, strike more often, and pack tighter.
     enemy.setSpeedScale(s.speed);
     enemy.setAggression(s.aggression);
+    this.onSpawn?.(enemy);
     this.enemies.push(enemy);
   }
 

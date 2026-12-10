@@ -38,10 +38,19 @@ export class TerrainSystem extends Phaser.Scene {
     const base = this.add.graphics().setDepth(-10);
     base.fillStyle(0x12101a);
     base.fillRect(-this.width / 2, -this.height / 2, this.width, this.height);
+    if (this.tilePipeline) base.setPipeline(this.tilePipeline);
   }
 
   /** The biome currently under the player (or null before the first paint). */
   public biomeKey: string | null = null;
+
+  /**
+   * Optional render pipeline (e.g. "Light2D") applied to every tile as it is
+   * created. Tiles are destroyed and re-created each frame, so the pipeline
+   * must be set here rather than as a one-off pass over live objects. Set to
+   * null (the default) to keep terrain on the default pipeline.
+   */
+  public tilePipeline: string | null = null;
 
   /** Re-paint every tile around the current player position. */
   renderBiomeTiles(playerX: number, playerY: number) {
@@ -66,6 +75,9 @@ export class TerrainSystem extends Phaser.Scene {
         // Pinned below the enemies (depth 5) and player (depth 10) so characters
         // always read on top of the ground tiles, regardless of creation order.
         const g = this.add.graphics().setDepth(-5);
+        // Route through the lighting pipeline (Phase A: ambient day/night) —
+        // tiles are re-created every frame, so this must happen here, per tile.
+        if (this.tilePipeline) g.setPipeline(this.tilePipeline);
         g.fillStyle(color);
         g.fillRect(0, 0, this.tile, this.tile);
         g.setPosition(worldX, worldY);

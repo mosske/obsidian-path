@@ -208,6 +208,15 @@ export class Enemy {
     return this.type.key;
   }
 
+  /**
+   * The live Phaser sprite, or null until init() resolves. Exposed read-only
+   * for rendering hooks (e.g. routing the sprite through the Light2D
+   * pipeline); gameplay code must use the entity's own fields.
+   */
+  public get spriteObject(): Phaser.GameObjects.Sprite | null {
+    return this.sprite ?? null;
+  }
+
   /** Binds the keyboard once and bakes an asset-free sprite texture. */
   async init(opts: EnemyOptions = {}): Promise<void> {
     const kb = this.scene.input.keyboard;

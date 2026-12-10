@@ -16,6 +16,7 @@ import {
   type ItemBonuses,
 } from "../gameState/stats";
 import { AudioManager } from "../systems/AudioManager";
+import { LightingSystem } from "../systems/LightingSystem";
 import { StatusEffectSystem } from "../systems/statusEffects";
 import { WardenManager } from "../gameState/wardens";
 import { Boss, BossDef } from "../entities/boss";
@@ -51,6 +52,9 @@ function equipmentBonuses(): ItemBonuses {
  */
 export class GameScene extends Phaser.Scene {
   private terrain!: TerrainSystem;
+
+  /** Dynamic ambient lighting + day/night sky clock (Lighting Phase A). */
+  private lighting!: LightingSystem;
   private player!: Player;
   private combat!: CombatSystem;
   private effects!: EffectSystem;
@@ -101,10 +105,23 @@ export class GameScene extends Phaser.Scene {
     // is applied every frame in update().
     this.effects = new EffectSystem(this);
 
+    // Dynamic lighting + day/night sky clock (Lighting Phase A). Created before
+    // the terrain and entities so their sprites/tiles can be routed through the
+    // Light2D pipeline; on Canvas renderers it degrades gracefully to an unlit
+    // world with a still-ticking clock (schedules keep working).
+    this.lighting = new LightingSystem(this);
+
     this.player = new Player(this, { x: 0, y: 0, speed: 160, effects: this.effects });
     await this.player.init({ x: size.w / 2, y: size.h / 2 });
+    // The player is a world object: ambient light (and later equipment/torch
+    // point lights) affect them. HUD chrome and overlays stay unlit.
+    this.lighting.lightify(this.player.spriteObject);
 
     this.terrain = new TerrainSystem(size.w, size.h);
+    // Terrain tiles are destroyed and recreated every frame, so the pipeline
+    // must be applied at tile-generation time — set once here, consumed by
+    // every tile the terrain system builds (no-op while the pipeline is off).
+    if (this.lighting.active) this.terrain.tilePipeline = "Light2D";
     this.terrain.create();
 
     // Drive the combat loop every frame (enemy chase/strike/reap/loot). Fires a
@@ -115,6 +132,8 @@ export class GameScene extends Phaser.Scene {
     // XP is banked by the combat system on every kill; a level-up fires this
     // flourish (the XP itself needs no scene-side handling).
     this.combat.onLevelUp = (levels) => this.levelUpFeedback(levels);
+    // Every freshly spawned enemy joins the lit world (no-op on Canvas fallback).
+    this.combat.onSpawn = (enemy) => this.lighting.lightify(enemy.spriteObject);
     await this.combat.spawnNearPlayer();
 
     // Biome-harshness effects (Frost/Ember tick damage regardless of hit-stop) and
@@ -281,6 +300,11 @@ export class GameScene extends Phaser.Scene {
     // Biome-harshness effects tick regardless of hit-stop, so Frost/Ember damage
     // keeps landing while the player is stunned or recovering.
     this.statusEffects?.update(delta / 1000);
+
+    // Sky clock advances in real time — even during hit-stop or respawn beats,
+    // the world keeps its own hours (Phase A hook for future NPC/monster
+    // schedules via onPhaseChange).
+    this.lighting.update(delta);
 
     // Smooth camera follow toward the sprite's world position (top-down view),
     // nudged by screen shake so impacts read as physical feedback.
