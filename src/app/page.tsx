@@ -41,6 +41,17 @@ export default function GamePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Register the offline service worker (production only — dev hot-reload and
+  // the SW's stale-while-revalidate cache fight each other). Runs client-side
+  // after mount, so SSR pre-render never touches `navigator`.
+  useEffect(() => {
+    if (process.env.NODE_ENV !== "production") return;
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.register("/sw.js").catch(() => {
+      /* registration failure is non-fatal — the game runs fine online */
+    });
+  }, []);
+
   // Poll the engine for live HUD state and push it into React.
   useEffect(() => {
     const game = getInstance();

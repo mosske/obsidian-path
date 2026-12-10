@@ -7,6 +7,16 @@ export const metadata: Metadata = {
   description:
     "A 2D top-down retro procedural roguelite — descend the path, survive the dark.",
   applicationName: "The Obsidian Path",
+  // PWA: app-name/manifest hooks so mobile browsers offer "Add to Home Screen"
+  // with the right name and icon.
+  manifest: "/manifest.webmanifest",
+  icons: {
+    icon: [
+      { url: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: "/icons/icon-192.png",
+  },
 };
 
 // PWA mobile scaling: device-width keeps the canvas at viewport width (no
