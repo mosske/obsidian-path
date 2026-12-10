@@ -45,7 +45,9 @@ export default function GamePage() {
   // the SW's stale-while-revalidate cache fight each other). Runs client-side
   // after mount, so SSR pre-render never touches `navigator`.
   useEffect(() => {
-    if (process.env.NODE_ENV !== "production") return;
+    // Read NODE_ENV off globalThis so this file needs no @types/node (the
+    // bundler still inlines/defines it in production builds).
+    if ((globalThis as { process?: { env?: { NODE_ENV?: string } } }).process?.env?.NODE_ENV !== "production") return;
     if (!("serviceWorker" in navigator)) return;
     navigator.serviceWorker.register("/sw.js").catch(() => {
       /* registration failure is non-fatal — the game runs fine online */

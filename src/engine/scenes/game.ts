@@ -1,5 +1,6 @@
 import Phaser from "phaser";
 import { Player } from "../entities/player";
+import type { Enemy } from "../entities/enemy";
 import { TouchInput } from "../entities/TouchInput";
 import { TerrainSystem } from "../systems/terrain";
 import { CombatSystem } from "../combat/combatSystem";
@@ -17,6 +18,7 @@ import {
 } from "../gameState/stats";
 import { AudioManager } from "../systems/AudioManager";
 import { LightingSystem } from "../systems/LightingSystem";
+import { LightSourceRegistry } from "../systems/LightSourceRegistry";
 import { StatusEffectSystem } from "../systems/statusEffects";
 import { WardenManager } from "../gameState/wardens";
 import { Boss, BossDef } from "../entities/boss";
@@ -55,6 +57,10 @@ export class GameScene extends Phaser.Scene {
 
   /** Dynamic ambient lighting + day/night sky clock (Lighting Phase A). */
   private lighting!: LightingSystem;
+  /** Dynamic point lights: equipment glows, enemy eyes, Veil-zone pools (Phase B). */
+  private pointLights!: LightSourceRegistry;
+  /** Last weapon key whose light we attached — gear swaps re-evaluate against it. */
+  private _lightWeaponKey: string | null = null;
   private player!: Player;
   private combat!: CombatSystem;
   private effects!: EffectSystem;
@@ -111,6 +117,10 @@ export class GameScene extends Phaser.Scene {
     // world with a still-ticking clock (schedules keep working).
     this.lighting = new LightingSystem(this);
 
+    // Point-light registry (Lighting Phase B). Inherits the pipeline's live
+    // state from LightingSystem: on Canvas renderers it keeps bookkeeping only.
+    this.pointLights = new LightSourceRegistry(this, this.lighting.active);
+
     this.player = new Player(this, { x: 0, y: 0, speed: 160, effects: this.effects });
     await this.player.init({ x: size.w / 2, y: size.h / 2 });
     // The player is a world object: ambient light (and later equipment/torch
@@ -132,9 +142,23 @@ export class GameScene extends Phaser.Scene {
     // XP is banked by the combat system on every kill; a level-up fires this
     // flourish (the XP itself needs no scene-side handling).
     this.combat.onLevelUp = (levels) => this.levelUpFeedback(levels);
-    // Every freshly spawned enemy joins the lit world (no-op on Canvas fallback).
-    this.combat.onSpawn = (enemy) => this.lighting.lightify(enemy.spriteObject);
+    // Every freshly spawned enemy joins the lit world (no-op on Canvas fallback)
+    // and, if its flavor glows, gets a tracked eye-light attached; despawns
+    // detach it again so no light outlives its owner.
+    this.combat.onSpawn = (enemy) => {
+      this.lighting.lightify(enemy.spriteObject);
+      this.attachEnemyLights(enemy);
+    };
+    this.combat.onDespawn = (enemy) => this.detachEnemyLights(enemy);
     await this.combat.spawnNearPlayer();
+
+    // Veil-corrupted zones glow: a broad, soft light pool tinted by the biome
+    // the player stands in, tracking them as they walk. Re-tinted on every
+    // biome transition in update(); subtle enough to read as atmosphere.
+    this.retintZoneGlow(this.combat.biomeAt(this.player.x, this.player.y) ?? null);
+    // Attach the starting weapon's light (if any) right away; update() keeps
+    // this in sync across gear swaps.
+    this.syncEquipmentLight();
 
     // Biome-harshness effects (Frost/Ember tick damage regardless of hit-stop) and
     // the Primal Warden driver. The warden fires onAwaken() once its biome's depth
@@ -306,6 +330,12 @@ export class GameScene extends Phaser.Scene {
     // schedules via onPhaseChange).
     this.lighting.update(delta);
 
+    // Point lights: reposition entity-following sources, animate flicker, and
+    // re-evaluate the equipped weapon's light (gear swaps take effect a frame
+    // after equipping — cheap enough to poll the store's slot directly).
+    this.pointLights.update(delta);
+    this.syncEquipmentLight();
+
     // Smooth camera follow toward the sprite's world position (top-down view),
     // nudged by screen shake so impacts read as physical feedback.
     const cam = this.cameras.main as unknown as { x: number; y: number };
@@ -325,6 +355,8 @@ export class GameScene extends Phaser.Scene {
       this._lastBiome = biomeKey;
       this._lastBand = this.combat.depthBand;
       this.statusEffects?.onBiomeChange(biomeKey, this.combat.depthBand);
+      // The Veil-zone glow re-tints to the biome just entered (Phase B).
+      this.retintZoneGlow(biomeKey);
     }
 
     // Reveal terrain beneath the player each frame.
@@ -336,6 +368,82 @@ export class GameScene extends Phaser.Scene {
       this.deathText.setText("YOU DIED\nFloor " + this.gameManager.floor);
       this.deathText.setAlpha(this.gameManager.isGameOver ? 1 : 0);
     }
+  }
+
+  // --- Dynamic point lights (Lighting Phase B) --------------------------------
+
+  /**
+   * Attach a flavor's glowing-eye light if it has one. The light tracks the
+   * enemy's live position each frame via `follows`, so it stays glued through
+   * chases and despawns cleanly via the CombatSystem's onDespawn hook.
+   */
+  private attachEnemyLights(enemy: Enemy): void {
+    const def = enemy.eyeLightDef;
+    if (!def) return;
+    this.pointLights.attach(`enemy:${enemy.id}`, {
+      radius: def.radius,
+      color: def.color,
+      intensity: def.intensity ?? 0.8,
+      follows: () => ({ x: enemy.x, y: enemy.y }),
+    });
+  }
+
+  /** Detach an enemy's eye-light (fired on death AND on pack clear). */
+  private detachEnemyLights(enemy: Enemy): void {
+    this.pointLights.detach(`enemy:${enemy.id}`);
+  }
+
+  /**
+   * Keep the player's equipment light in sync with the weapon slot. Polls the
+   * inventory's equipped-weapon key (a plain property read); when it changes,
+   * re-attaches the new weapon's `light` def or detaches it. Fire-swords,
+   * staves, and the Wanderer's Torch glow; plain steel does not.
+   */
+  private syncEquipmentLight(): void {
+    const inv = InventoryStore.getInstance();
+    const key = inv.equipped.weapon;
+    if (key === this._lightWeaponKey) return;
+    this._lightWeaponKey = key;
+    const def = key ? ITEMS[key] : undefined;
+    if (!def?.light) {
+      this.pointLights.detach("player:light");
+      return;
+    }
+    const l = def.light;
+    this.pointLights.attach("player:light", {
+      radius: l.radius,
+      color: l.color,
+      intensity: l.intensity ?? 1,
+      flicker: l.flicker,
+      follows: () => {
+        const p = this.player?.worldPos;
+        return p ? { x: p.x, y: p.y } : null;
+      },
+    });
+  }
+
+  /**
+   * Re-tint the Veil-corrupted zone glow for the biome just entered. The whole
+   * current world is Veil-touched (obsidian wastes, ember hollows, frostreach),
+   * so every biome carries a soft colored pool around the player: violet for
+   * the wastes, warm ember for the hollows, cold blue for the reach.
+   */
+  private retintZoneGlow(biomeKey: string | null): void {
+    const tints: Record<string, { color: number; radius: number; intensity: number }> = {
+      obsidian: { color: 0x6a4fc0, radius: 300, intensity: 0.2 },
+      ember: { color: 0xd94f3d, radius: 280, intensity: 0.18 },
+      frost: { color: 0x6b9fd8, radius: 280, intensity: 0.18 },
+    };
+    const tint = (biomeKey && tints[biomeKey]) || tints.obsidian;
+    this.pointLights.attach("zone:glow", {
+      radius: tint.radius,
+      color: tint.color,
+      intensity: tint.intensity,
+      follows: () => {
+        const p = this.player?.worldPos;
+        return p ? { x: p.x, y: p.y } : null;
+      },
+    });
   }
 
   /** Spawn a Primal Warden boss at the player's position for its guarding biome. */

@@ -75,6 +75,14 @@ export class CombatSystem {
    */
   public onSpawn?: (enemy: Enemy) => void;
 
+  /**
+   * Optional despawn callback (scene-owned): fired immediately before an enemy
+   * is destroyed — both when it dies and when the pack is cleared. The scene
+   * uses it to detach the foe's tracked lights (glowing eyes, phase-B) so no
+   * light object outlives its owner.
+   */
+  public onDespawn?: (enemy: Enemy) => void;
+
   constructor(
     private readonly scene: Scene,
     private readonly player: Player,
@@ -123,7 +131,10 @@ export class CombatSystem {
 
   /** Remove every live enemy (called when a run ends / before re-spawning). */
   public clear(): void {
-    for (const e of this.enemies) e.destroy();
+    for (const e of this.enemies) {
+      this.onDespawn?.(e);
+      e.destroy();
+    }
     this.enemies = [];
   }
 
@@ -154,6 +165,8 @@ export class CombatSystem {
       // Notify the scene at the moment of death — it fires a pickup flourish and,
       // if the drop was an item, plays the loot sound right there.
       this.onKill?.();
+      // Detach any tracked lights (glowing eyes) before the entity goes away.
+      this.onDespawn?.(e);
       e.destroy();
       this._kills++;
     }

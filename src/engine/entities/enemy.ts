@@ -28,6 +28,12 @@ export interface EnemyType {
   behavior: "aggressive" | "hunting";
   /** px radius around the target that provokes a hunting enemy to attack. */
   provokeRadius: number;
+  /**
+   * Glowing-eye point light (Lighting Phase B). When present, the owning
+   * scene attaches a small colored light that tracks the enemy — wraiths
+   * smolder violet, imps gutter ember-red. Omit for mundane beasts.
+   */
+  eyeLight?: { color: number; radius: number; intensity?: number };
 }
 
 /**
@@ -48,6 +54,8 @@ export const ENEMY_TYPES: Record<string, EnemyType> = {
     behavior: "aggressive", // relentless shadow that always pursues
     provokeRadius: 0,
     palette: { body: 0x2a1f3d, accent: 0x8a5cf6 },
+    // Violet eye-glow: the wraith is visible before it rounds the corner.
+    eyeLight: { color: 0x8a5cf6, radius: 55, intensity: 0.8 },
   },
   imp: {
     key: "imp",
@@ -61,6 +69,8 @@ export const ENEMY_TYPES: Record<string, EnemyType> = {
     behavior: "hunting", // flees until the player closes in, then charges
     provokeRadius: 64,
     palette: { body: 0xd94f3d, accent: 0xffb47a },
+    // Ember eye-glow: little furnace-sparks trailing the imp through the dark.
+    eyeLight: { color: 0xff6a3d, radius: 48, intensity: 0.85 },
   },
   frostWight: {
     key: "frostWight",
@@ -142,7 +152,13 @@ interface EnemyOptions {
  * contact with an attack cooldown). Vitality is tracked here so death is local to
  * the enemy; the owning CombatSystem removes destroyed instances.
  */
+/** Monotonic instance counter — stable ids key lighting attach/detach. */
+let nextEnemyId = 1;
+
 export class Enemy {
+  /** Stable per-instance id (unique for the session; never reused). */
+  public readonly id: number = nextEnemyId++;
+
   private readonly type: EnemyType;
   private readonly minSeparation = 28; // px, keeps a pack from collapsing
 
@@ -206,6 +222,15 @@ export class Enemy {
   /** Flavor key used for loot tables / flavor lookups (e.g. "wraith", "brute"). */
   public getFlavorKey(): string {
     return this.type.key;
+  }
+
+  /**
+   * Glowing-eye light definition for this flavor, or null for mundane beasts.
+   * The owning scene attaches/detaches a tracked point light from it
+   * (Lighting Phase B); gameplay code must not depend on this existing.
+   */
+  public get eyeLightDef(): EnemyType["eyeLight"] | null {
+    return this.type.eyeLight ?? null;
   }
 
   /**

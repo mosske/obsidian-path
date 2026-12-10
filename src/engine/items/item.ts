@@ -61,6 +61,23 @@ export interface ConsumableEffect {
   buff?: ConsumableBuff;
 }
 
+/**
+ * Point-light emission granted by an item while equipped (Lighting Phase B).
+ * The scene reads this off the player's equipped weapon to drive a torch /
+ * fire-sword glow — equipment IS the light source, so swapping gear swaps the
+ * light with it (no separate event wiring needed).
+ */
+export interface ItemLight {
+  /** Hex color (0xRRGGBB) the light blends onto the world. */
+  color: number;
+  /** Light reach in px before falloff. */
+  radius: number;
+  /** Blend strength 0..1 (default 1). Fire-swords read well around 0.8–1. */
+  intensity?: number;
+  /** Flame flicker; omit for steady magical glows (staves, enchanted blades). */
+  flicker?: { amplitude: number; speed: number };
+}
+
 export interface ItemDef {
   key: string;
   name: string;
@@ -69,6 +86,8 @@ export interface ItemDef {
   value: number; // score / gold-ish worth, used for sorting + sell hints later
   stats?: EquipmentStats;
   effect?: ConsumableEffect;
+  /** Point-light emission while equipped (fire-swords, staves, torches). */
+  light?: ItemLight;
   /**
    * Stat/derived-ability bonuses granted while equipped (Phase 1). Bags and
    * pouches carry none — they are carried, not worn for power.
@@ -93,6 +112,8 @@ export const ITEMS: Record<string, ItemDef> = {
     rarity: "uncommon",
     value: 20,
     stats: { attack: 2 },
+    // A shard of living ember: the blade itself burns faintly at night.
+    light: { color: 0xff7a4d, radius: 95, intensity: 0.9, flicker: { amplitude: 0.14, speed: 7 } },
     color: "#d94f3d",
   },
   obsidian_edge: {
@@ -102,6 +123,8 @@ export const ITEMS: Record<string, ItemDef> = {
     rarity: "rare",
     value: 45,
     stats: { attack: 3 },
+    // Veil-touched glass: a steady, cold violet shimmer rather than a flame.
+    light: { color: 0x8a5cf6, radius: 80, intensity: 0.55 },
     color: "#1e1e24",
   },
   frostbite_fang: {
@@ -111,6 +134,7 @@ export const ITEMS: Record<string, ItemDef> = {
     rarity: "uncommon",
     value: 25,
     stats: { attack: 2 },
+    light: { color: 0x9fc8e8, radius: 75, intensity: 0.5 },
     color: "#6b7280",
   },
   cultist_blade: {
@@ -120,6 +144,8 @@ export const ITEMS: Record<string, ItemDef> = {
     rarity: "legendary",
     value: 90,
     stats: { attack: 4 },
+    // Legendary Veil-forged steel: hungry violet flame.
+    light: { color: 0xa06cff, radius: 120, intensity: 1, flicker: { amplitude: 0.18, speed: 5.5 } },
     color: "#8a5cf6",
   },
   // The design doc's showcase item: +3 Strength AND +2 Melee Power. The stat
@@ -155,6 +181,8 @@ export const ITEMS: Record<string, ItemDef> = {
     value: 8,
     stats: { attack: 1 },
     bonuses: { stats: { int: 1 } },
+    // Apprentice staves cradle a faint warding glow — steady, not flickering.
+    light: { color: 0xd8b46a, radius: 70, intensity: 0.45 },
     color: "#6e5a3a",
   },
   pilgrims_mace: {
@@ -165,6 +193,18 @@ export const ITEMS: Record<string, ItemDef> = {
     value: 10,
     stats: { attack: 2 },
     color: "#8a8f98",
+  },
+  // The torch: the canonical light source for night exploration. Weak as a
+  // weapon on purpose — its value is the 150px pool of warm flickering light.
+  wanderers_torch: {
+    key: "wanderers_torch",
+    name: "Wanderer's Torch",
+    kind: "weapon",
+    rarity: "common",
+    value: 6,
+    stats: { attack: 1 },
+    light: { color: 0xffa64d, radius: 150, intensity: 1, flicker: { amplitude: 0.16, speed: 8 } },
+    color: "#e08a3c",
   },
 
   // --- Armor ---------------------------------------------------------------
