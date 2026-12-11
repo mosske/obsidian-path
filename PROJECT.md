@@ -8,7 +8,7 @@ design, or progress changes so future sessions pick up exactly where we left off
 - **Genre:** Top-down retro procedural roguelite (dark, atmospheric descent/exploration)
 - **Platform:** Web — Progressive Web App (PWA), runs in any modern browser
 - **Engine/Framework:** Phaser 3.80 for the game runtime; Next.js 15 (App Router) as the app shell + Tailwind CSS for HUD/overlays
-- **Status:** Pre-production — architecture scaffolded, direction locked
+- **Status:** Pre-production — **pivot to turn-based mobile RPG loop** (see §2g, the active plan)
 
 ## 2. Design Pillars (LOCKED IN with player — 2025 revision)
 1. **Split aesthetic:** obsidian/black-glass is the FRAME — intro screens, menus, HUD chrome, and the Veil-corrupted zones. The WORLD itself is naturalistic and standard per biome (greens for plains/forest/jungle, sands for beach/desert, whites/light-greys/light-blue for snow, greys/browns + green grass for mountains, blues/greens for water, browns/greys + green plants for mud/marsh, tile/stone/wood pavements + brighter carpets/rugs for towns & indoors).
@@ -82,6 +82,64 @@ Male/Female choice at start (FIXED thereafter) + swappable visuals (hair, face, 
 - **HUD**: clock chip top-center — `Day X · HH:MM (AM/PM)` + phase label (Sun/Moon icon); tapping it opens the Rest/Wait modal. `GameUI` gets `{day, hour, phase}` pushed through `gameManager.setClock()` each frame, polled at 1 Hz.
 - **Rest/Wait modal** (`components/ui/RestModal.tsx`): presets — Wait 1 Hour, Wait Until Dawn (06:00), Wait Until 3:00 PM, Sleep Until Morning — each previews duration ("3h 20m", "tomorrow" marker when crossing midnight) + heal estimate; free picker for any hour 0–23 up to 24 h ahead. React→engine via `obsidian-rest` CustomEvent, result back via `obsidian-rest-result` (toast). Engine never imports React.
 - **Rules** (`systems/restSystem.ts`, pure logic): resting blocked while enemies are alive ("Cannot rest with enemies nearby"); fast-forward fires `onPhaseChange`/`onDayChange` + clock persistence; healing blended by night fraction — **night sleep 0.5 HP/h vs daytime wait 0.15 HP/h** (no mana system exists yet; vitality only); **ambush interrupt chance** in Veil-corrupted biomes (obsidian 30%, ember/frost 20%) — on ambush 1–2 enemies spawn and the rest fails. All math runtime-verified.
+
+## 2g. Turn-Based RPG Overhaul (player direction — locked 2026-12; THE active plan)
+
+**Product pivot (player, verbatim intent):** shift from real-time block/swarm chaos to a
+**structured, readable, turn-based mobile RPG loop** — references: *Pixel Dungeon* and
+*Doom & Destiny*. Three milestones, each committed + verified on `main` before the next.
+
+### Milestone 1 — Viewport lock, pixel art, turn-based core
+- **Viewport lock:** `100dvh` body, `overflow: hidden`, `overscroll-behavior: none`,
+  `touch-action: none` globally (game canvas + HUD); Phaser camera tracks the player
+  tightly (snap-follow + shake) so the world fills the screen instead of floating.
+  Virtual joystick + action buttons stay in safe screen corners.
+- **Pixel-art pass (replace block/dot placeholders):**
+  - Naturalistic biome overhaul (§2 pillar 1 finally implemented): height **and**
+    moisture noise → plains/forest/beach/desert/snow/mountain/water/marsh, with the
+    three Veil-corrupted biomes surviving as rare unnatural pockets (lore bridge).
+  - Deterministic per-tile props drawn into the terrain pass: trees (pine/oak), rocks,
+    cacti, reeds, waves, snow sparkles — readable pixel shapes, stable per tile (hashed).
+  - Player + every enemy flavor re-drawn as distinct upright 32×32 pixel-art sprites
+    (outlined, multi-tone; no sideways rotation — Tibia-style upright sprites, flip on
+    horizontal facing). New natural-world flavors (e.g. rat) join the bestiary.
+- **Turn-based core:** a `TurnDirector` state machine — PLAYER turn → action resolves
+  (move/attack/use-item/wait/dodge-roll) → ENEMY turn (each active enemy within aggro
+  range takes one action: step toward or strike) → back to PLAYER. One action per
+  turn; snappy tween animation (~110–130ms per step) keeps it readable, not sluggish.
+  Input is edge-triggered (joystick flick = one step, WASD press = one step); a WAIT
+  button ends the turn without acting. Enemies idle outside aggro range — no dogpiles.
+  New encounters trickle in as the player travels so the world never goes empty.
+- **Death & exit:** clean Respawn on death (existing beat, explicit) + Exit to Main
+  Menu (lands in M2's title screen; interim = full reload).
+- HUD gains a turn indicator (Your Turn / Enemy Turn) so the loop state is always legible.
+
+### Milestone 2 — Title screen + local multi-slot Save/Load
+- **Title Screen** launches `/`: splash/branding + **New Game** (→ Character Creation,
+  structured so an intro sequence can plug in later), **Load Game**, **Settings**.
+- **In-game menu** (from the Paper Doll): **Save Game**, **Load Game**, **Settings**,
+  **Exit to Main Menu**.
+- **Save system** (localStorage, structured cleanly for future export/import):
+  - Save Game → **New Save** row with custom-name text input on top of the save list;
+    selecting an existing save overwrites it and refreshes its thumbnail + timestamp.
+  - Lists sorted **latest first** in both Save and Load screens: thumbnail image
+    (downscaled canvas snapshot), save name, date/time, **Delete** per entry.
+  - Snapshot captures: character (stats/XP/gold/appearance/role), inventory + equipment,
+    world position + biome, floor/quest state, world clock (day/hour). Load restores all.
+- Settings (basic v1): audio on/off, control hints, credits.
+
+### Milestone 3 — Tutorial → Portal → random starting town + starter quest
+- **Tutorial** area: short scripted ground (practice targets, hint banners for
+  move/attack/wait) ending at a glowing **Portal**.
+- **Portal** transports the player to a **random safe starting town**: walled/fenced
+  hamlet (houses, well, props) at a random world location, with starting gold,
+  a **vendor** (buy basic weapons/armor/potions), and a **quest giver**.
+- **Starter quest** (e.g. exterminate rats in the outskirts / collect firewood):
+  minimal `QuestSystem` slice — one tracked objective, HUD progress, XP + gold reward.
+  The full quest log / maps / living-world evolution remain §2e's future phases.
+
+**Sequencing rule:** each milestone = one commit (plan → implement → typecheck +
+`next build` green → PROJECT.md updated → push → Vercel green) before the next begins.
 
 ## 3. Core Mechanics (implemented)
 - **Step 1 — Player & input** (`entities/player.ts`): asset-free procedural sprite, 8-dir WASD+arrow movement via Phaser's active-keyboard API; orthographic camera follows the player each frame.
