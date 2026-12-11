@@ -1,6 +1,6 @@
 import * as Phaser from "phaser";
 import { sampleHeight } from "./noise";
-import { getBiome, BIOMES, heightToBiome } from "./biomes";
+import { getBiome, heightToBiome } from "./biomes";
 
 /** Convert a "#rrggbb" hex string to a Phaser 0xRRGGBB color number. */
 function hexToRgb(hex: string): number {
@@ -10,92 +10,111 @@ function hexToRgb(hex: string): number {
 /**
  * Procedural terrain renderer.
  *
- * As the player moves, this samples height noise at each visible tile's world
- * coordinate, maps it to a biome via biomes.ts rules, and paints colored Graphics
- * tiles around the viewport. Tiles are recycled as they enter/leave view so
- * movement stays cheap. The base layer is a single solid obsidian quad; each tile
- * overrides its fill color with its biome's palette entry (a "#rrggbb" string).
+ * A plain (non-Scene) system owned by the GameScene: it holds ONE persistent
+ * Graphics object pinned under everything else (depth -5) and repaints the
+ * visible tile grid around the player whenever the camera-relevant anchor
+ * moves. As the player walks, each visible tile's world coordinate is sampled
+ * through the height noise, mapped to a biome via biomes.ts rules, and filled
+ * with that biome's palette color — so movement stays a cheap clear-and-refill
+ * instead of the old destroy-and-recreate-every-frame churn (which also
+ * crashed because a standalone Phaser.Scene is never booted and has no
+ * display list to add objects to).
  */
-export class TerrainSystem extends Phaser.Scene {
-  private readonly cols = 8;
-  private readonly rows = 8;
+export class TerrainSystem {
+  /** Tile edge length in world pixels — matches the scene's gameplay tile. */
   private readonly tile = 64;
 
-  /** Recycled per-frame so we never leak Graphics objects. */
-  private tiles: Phaser.GameObjects.Graphics[] = [];
-
-  private width = 0;
-  private height = 0;
-
-  constructor(width: number, height: number) {
-    super({ key: "Terrain" });
-    this.width = width;
-    this.height = height;
-  }
-
-  create() {
-    // Dark ground fill for the whole viewport (rendered behind everything).
-    const base = this.add.graphics().setDepth(-10);
-    base.fillStyle(0x12101a);
-    base.fillRect(-this.width / 2, -this.height / 2, this.width, this.height);
-    if (this.tilePipeline) base.setPipeline(this.tilePipeline);
-  }
+  private readonly scene: Phaser.Scene;
+  private readonly gfx: Phaser.GameObjects.Graphics;
 
   /** The biome currently under the player (or null before the first paint). */
   public biomeKey: string | null = null;
 
   /**
-   * Optional render pipeline (e.g. "Light2D") applied to every tile as it is
-   * created. Tiles are destroyed and re-created each frame, so the pipeline
-   * must be set here rather than as a one-off pass over live objects. Set to
-   * null (the default) to keep terrain on the default pipeline.
+   * Optional render pipeline (e.g. "Light2D") applied to the terrain surface.
+   * Assigned once by the scene when the lighting pipeline is live; the setter
+   * forwards it to the persistent Graphics so ambient light reaches every
+   * tile with zero per-frame cost.
    */
-  public tilePipeline: string | null = null;
+  private _tilePipeline: string | null = null;
 
-  /** Re-paint every tile around the current player position. */
-  renderBiomeTiles(playerX: number, playerY: number) {
-    // Recycle last frame's tiles (destroy them; they leave the view).
-    for (const g of this.tiles) g.destroy();
-    this.tiles.length = 0;
+  /** Last painted grid anchor + viewport, so identical frames skip the repaint. */
+  private lastAnchorX = Number.NaN;
+  private lastAnchorY = Number.NaN;
+  private lastW = -1;
+  private lastH = -1;
 
-    const originX = Math.round(playerX / this.tile - 0.5 * this.cols);
-    const originY = Math.round(playerY / this.tile - 0.5 * this.rows);
+  constructor(scene: Phaser.Scene) {
+    this.scene = scene;
+    // Pinned below enemies (depth 5) and the player (depth 10) so characters
+    // always read on top of the ground, regardless of creation order.
+    this.gfx = scene.add.graphics().setDepth(-5);
+  }
 
-    for (let cx = 0; cx < this.cols; cx++) {
-      for (let cy = 0; cy < this.rows; cy++) {
-        const worldX = playerX + (cx - 0.5 * this.cols) * this.tile;
-        const worldY = playerY + (cy - 0.5 * this.rows) * this.tile;
+  public get tilePipeline(): string | null {
+    return this._tilePipeline;
+  }
 
+  public set tilePipeline(pipeline: string | null) {
+    this._tilePipeline = pipeline;
+    if (pipeline) this.gfx.setPipeline(pipeline);
+  }
+
+  /** Repaint the tile grid around the player (skips when nothing changed). */
+  renderBiomeTiles(playerX: number, playerY: number): void {
+    const vw = this.scene.scale.width;
+    const vh = this.scene.scale.height;
+
+    // Grid anchor = the player's tile cell. Repaint only when the anchor or
+    // the viewport size changes — walking within one tile is free.
+    const ax = Math.round(playerX / this.tile);
+    const ay = Math.round(playerY / this.tile);
+    if (ax === this.lastAnchorX && ay === this.lastAnchorY && vw === this.lastW && vh === this.lastH) {
+      return;
+    }
+    this.lastAnchorX = ax;
+    this.lastAnchorY = ay;
+    this.lastW = vw;
+    this.lastH = vh;
+
+    const g = this.gfx;
+    g.clear();
+
+    const t = this.tile;
+    // Base fill first (covers any seam while the camera lags the player),
+    // then the biome tiles on top, with a one-tile margin beyond the viewport.
+    g.fillStyle(0x12101a);
+    g.fillRect(playerX - vw / 2 - t, playerY - vh / 2 - t, vw + t * 2, vh + t * 2);
+
+    const x0 = Math.floor((playerX - vw / 2 - t) / t) * t;
+    const x1 = playerX + vw / 2 + t;
+    const y0 = Math.floor((playerY - vh / 2 - t) / t) * t;
+    const y1 = playerY + vh / 2 + t;
+
+    for (let wx = x0; wx <= x1; wx += t) {
+      for (let wy = y0; wy <= y1; wy += t) {
         // Noise height -> biome key -> palette entry.
-        const biome = getBiome(heightToBiome(sampleHeight(worldX, worldY)));
+        const biome = getBiome(heightToBiome(sampleHeight(wx + t / 2, wy + t / 2)));
         if (!biome) continue; // defensive: never happens with the current table
-        this.biomeKey = biome.key;
-        const color = hexToRgb(biome.color);
+        g.fillStyle(hexToRgb(biome.color));
+        g.fillRect(wx, wy, t, t);
 
-        // Pinned below the enemies (depth 5) and player (depth 10) so characters
-        // always read on top of the ground tiles, regardless of creation order.
-        const g = this.add.graphics().setDepth(-5);
-        // Route through the lighting pipeline (Phase A: ambient day/night) —
-        // tiles are re-created every frame, so this must happen here, per tile.
-        if (this.tilePipeline) g.setPipeline(this.tilePipeline);
-        g.fillStyle(color);
-        g.fillRect(0, 0, this.tile, this.tile);
-        g.setPosition(worldX, worldY);
+        // Track the biome under the player's exact tile (harshness/warden hooks).
+        if (wx <= playerX && wx + t > playerX && wy <= playerY && wy + t > playerY) {
+          this.biomeKey = biome.key;
+        }
 
         // Optional surface detail from the noise field.
         if (biome.key === "frost") {
-          const h = sampleHeight(worldX * 0.01, worldY * 0.01);
+          const h = sampleHeight(wx * 0.01, wy * 0.01);
           g.fillStyle(h < 0 ? 0xcfe8ff : 0xffffff);
-          g.fillCircle(this.tile / 2, this.tile / 2, 6 + (-h) * 4);
+          g.fillCircle(wx + t / 2, wy + t / 2, 6 + (-h) * 4);
         } else if (biome.key === "ember") {
-          const h = sampleHeight(worldX * 0.01, worldY * 0.01);
+          const h = sampleHeight(wx * 0.01, wy * 0.01);
           g.fillStyle(0xd94f3d);
-          g.fillCircle(this.tile / 2, this.tile / 2, 6 + h * 5);
+          g.fillCircle(wx + t / 2, wy + t / 2, 6 + h * 5);
         }
-
-        this.tiles.push(g);
       }
     }
   }
-
 }

@@ -26,3 +26,6 @@ coverage/
 # typescript incremental
 *.tsbuildinfo
 next-env.d.ts
+
+# Device-test screenshots (not part of the app)
+attachments/

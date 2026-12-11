@@ -160,6 +160,29 @@ export default function GamePage() {
     return () => window.removeEventListener("obsidian-rest-result", onResult);
   }, []);
 
+  // World clock button ("Day X · HH:MM · Phase") — shared by both the
+  // landscape and portrait top-row layouts. Tapping it opens the Rest & Wait
+  // modal. Lives in the flex flow (pointer-events-auto inside the
+  // pointer-events-none row) so it can never overlap the stat panels.
+  const clockButton = (
+    <button
+      onClick={() => setRestOpen(true)}
+      title="Rest & Wait"
+      aria-label="Open rest and wait menu"
+      className="pointer-events-auto inline-flex shrink-0 items-center gap-1.5 rounded-md border border-ash/60 bg-pathstone/85 px-2 py-1.5 font-mono text-[10px] text-slate-200 backdrop-blur transition hover:bg-pathstone active:scale-95 sm:px-2.5 sm:text-xs"
+    >
+      {hud.phase === "night" ? (
+        <Moon className="h-3 w-3 shrink-0 text-sky-300" />
+      ) : (
+        <Sun className="h-3 w-3 shrink-0 text-amber-200" />
+      )}
+      <span className="whitespace-nowrap">
+        Day {hud.day} · {clockText(hud.hour)}
+      </span>
+      <span className="hidden whitespace-nowrap text-frost sm:inline">· {phaseLabel(hud.phase)}</span>
+    </button>
+  );
+
   return (
     <div className="relative h-dvh w-dvw overflow-hidden bg-obsidian-deep">
       {/* Dedicated Phaser viewport: fills the viewport exactly in every
@@ -167,32 +190,16 @@ export default function GamePage() {
           game on touch — so taps always land on HUD buttons, not the page. */}
       <div ref={containerRef} className="absolute inset-0 touch-none select-none" />
 
-      {/* World clock readout — "Day X • HH:MM · Phase". Tapping it opens the
-          classic RPG Rest & Wait modal. Raised above the stat panels (z-20) so
-          it stays readable at every orientation, and pointer-interactive like
-          the other HUD chrome (it lives outside the pointer-events-none row). */}
-      <button
-        onClick={() => setRestOpen(true)}
-        title="Rest & Wait"
-        aria-label="Open rest and wait menu"
-        className="absolute left-1/2 top-2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-md border border-ash/60 bg-pathstone/85 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 backdrop-blur transition hover:bg-pathstone active:scale-95 sm:top-4 sm:text-xs"
-      >
-        {hud.phase === "night" ? (
-          <Moon className="h-3 w-3 text-sky-300" />
-        ) : (
-          <Sun className="h-3 w-3 text-amber-200" />
-        )}
-        <span>
-          Day {hud.day} · {clockText(hud.hour)}
-        </span>
-        <span className="hidden text-frost sm:inline">· {phaseLabel(hud.phase)}</span>
-      </button>
+      {/* World clock readout lives INSIDE the top HUD row below (in-flow, so it
+          can never overlap the stat panels at any orientation). Tapping it
+          opens the classic RPG Rest & Wait modal. */}
 
       {/* Rest outcome toast — heals, waits, and ambush/combat-check failures
-          reported back by the engine via obsidian-rest-result. */}
+          reported back by the engine via obsidian-rest-result. Sits below the
+          top HUD row so it never covers the stat panels either. */}
       {restToast && (
         <div
-          className={`pointer-events-none absolute left-1/2 top-12 z-30 -translate-x-1/2 rounded-md border px-3 py-1.5 font-mono text-xs backdrop-blur sm:top-16 ${
+          className={`pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2 rounded-md border px-3 py-1.5 font-mono text-xs backdrop-blur sm:top-20 ${
             restToast.ok
               ? "border-emerald-500/40 bg-emerald-950/70 text-emerald-200"
               : "border-red-500/40 bg-red-950/70 text-red-200"
@@ -266,65 +273,68 @@ export default function GamePage() {
         </HudPanel>
       </div>
 
-      {/* Live dark-theme HUD overlay, fed by the engine each frame.
-          Columns swap when held in landscape; padding/icons/bars scale down
-          on narrow phones so text never clips at any orientation. */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-between p-2 sm:p-4 text-slate-200">
+      {/* Live dark-theme HUD overlay, fed by the engine each frame. ONE flex
+          row — stats left, world clock center, threats/floor right — so the
+          three elements sit side by side and can never overlap at any
+          orientation. Panels are min-w-0/flex-1 so they shrink (wrapping their
+          text) instead of shoving the clock off-screen on narrow phones. */}
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between gap-1.5 p-2 text-slate-200 sm:gap-3 sm:p-4">
         {landscape ? (
           <>
             {/* Landscape: stats move LEFT, identity moves RIGHT so the title
                 reads away from your thumb when held sideways. */}
-            <HudPanel className="w-1/2">
+            <HudPanel className="min-w-0 flex-1 overflow-hidden">
               <Stat icon={<Heart className="h-3 w-3 sm:h-4 sm:w-4 md:h-5 md:w-5 text-ember" />} label="Vitality" value={hud.vitality} max={hud.maxVitality} />
-              <div className="mt-1 flex items-center gap-1.5 break-words font-mono uppercase tracking-widest text-frost sm:text-xs md:tracking-widest">
-                <Compass className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-                The Obsidian Path
+              <div className="mt-1 flex min-w-0 items-center gap-1.5 truncate font-mono uppercase tracking-widest text-frost sm:text-xs md:tracking-widest">
+                <Compass className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                <span className="truncate">The Obsidian Path</span>
               </div>
             </HudPanel>
 
-            <HudPanel className="w-1/2">
+            {clockButton}
+
+            <HudPanel className="min-w-0 flex-1 overflow-hidden">
               <Stat icon={<Skull className="h-3 w-3 sm:h-4 sm:w-4 md:h-5 md:w-5 text-slate-400" />} label="Threats" value={hud.threats} max={6} />
-              <div className="mt-1 flex items-center gap-1.5 break-words font-mono uppercase tracking-widest text-frost sm:text-xs md:tracking-widest">
-                <Sparkles className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-                Descending… Floor {hud.floor} · Kills {hud.kills}
+              <div className="mt-1 flex min-w-0 items-center gap-1.5 truncate font-mono uppercase tracking-widest text-frost sm:text-xs md:tracking-widest">
+                <Sparkles className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                <span className="truncate">Descending… Floor {hud.floor} · Kills {hud.kills}</span>
               </div>
             </HudPanel>
           </>
         ) : (
           <>
             {/* Left column in portrait: identity + stats. */}
-            <HudPanel>
+            <HudPanel className="min-w-0 flex-1 overflow-hidden">
               <Stat icon={<Heart className="h-3 w-3 sm:h-4 sm:w-4 text-ember" />} label="Vitality" value={hud.vitality} max={hud.maxVitality} />
-              <div className="mt-1 flex items-center gap-1.5 break-words text-[10px] sm:text-xs font-mono uppercase tracking-wider sm:tracking-widest text-frost">
-                <Compass className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-                The Obsidian Path
+              <div className="mt-1 flex min-w-0 items-center gap-1.5 truncate text-[10px] sm:text-xs font-mono uppercase tracking-wider sm:tracking-widest text-frost">
+                <Compass className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                <span className="truncate">The Obsidian Path</span>
               </div>
             </HudPanel>
 
-            <HudPanel>
+            {clockButton}
+
+            <HudPanel className="min-w-0 flex-1 overflow-hidden">
               <Stat icon={<Skull className="h-3 w-3 sm:h-4 sm:w-4 text-slate-400" />} label="Threats" value={hud.threats} max={6} />
-              <div className="mt-1 flex items-center gap-1.5 break-words text-[10px] sm:text-xs font-mono uppercase tracking-wider sm:tracking-widest text-frost">
-                <Sparkles className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-                Descending… Floor {hud.floor} · Kills {hud.kills}
+              <div className="mt-1 flex min-w-0 items-center gap-1.5 truncate text-[10px] sm:text-xs font-mono uppercase tracking-wider sm:tracking-widest text-frost">
+                <Sparkles className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                <span className="truncate">Descending… Floor {hud.floor} · Kills {hud.kills}</span>
               </div>
             </HudPanel>
           </>
         )}
       </div>
 
-      {/* Mobile-only touch-controls hint (hidden on desktop ≥sm). */}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center p-2 sm:p-4">
-        <div className="sm:hidden rounded-md border border-ash/50 bg-pathstone/70 px-3 py-1.5 text-[10px] font-mono uppercase tracking-widest text-frost backdrop-blur">
-          Joystick + buttons on screen · tap Inventory for items
-        </div>
-      </div>
+      {/* (The old mobile "joystick + buttons" hint bar lived here. It was
+          removed: real on-screen touch controls are now drawn by the engine
+          (TouchInput), and the bar overlapped the save/slot panel.) */}
 
       {/* Rest & Wait modal — opened by tapping the HUD clock. Centered sheet,
           dim backdrop closes it; the live hud state feeds its clock preview
           and the enemies-nearby lock. */}
       {restOpen && (
         <div className="pointer-events-auto absolute inset-0 z-31 flex items-center justify-center p-2 sm:p-4">
-          <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-sm" onClick={() => setRestOpen(false)} />
+          <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setRestOpen(false)} />
           <RestModal
             className="relative w-[min(94vw,22rem)]"
             day={hud.day}
@@ -341,7 +351,7 @@ export default function GamePage() {
           it on outside tap. */}
       {invOpen && (
         <div className="pointer-events-auto absolute inset-0 z-31 flex items-end justify-end p-2 sm:p-4">
-          <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-sm" onClick={() => setInvOpen(false)} />
+          <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setInvOpen(false)} />
           <InventoryPanel className="relative w-[min(92vw,18rem)] max-w-[18rem]" />
         </div>
       )}
@@ -350,7 +360,7 @@ export default function GamePage() {
           React owns the open state, the engine never sees it. */}
       {charOpen && !needsCreation && (
         <div className="pointer-events-auto absolute inset-0 z-31 flex items-center justify-end p-2 sm:p-4">
-          <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-sm" onClick={() => setCharOpen(false)} />
+          <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setCharOpen(false)} />
           <CharacterSheet
             className="relative max-h-[92dvh] w-[min(94vw,26rem)]"
             onClose={() => setCharOpen(false)}
@@ -386,10 +396,12 @@ function Stat({
 }) {
   const pct = Math.max(0, Math.min(100, (value / max) * 100));
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex min-w-0 items-center gap-2">
       {icon}
-      <span className="text-[10px] sm:text-[11px] font-mono uppercase tracking-widest text-frost">{label}</span>
-      <div className="max-w-[9rem] h-1.5 w-14 sm:w-20 md:w-24 lg:w-28 xl:w-32 overflow-hidden rounded-full bg-obsidian">
+      {/* Label drops out on the narrowest phones (<400px) so the bar and the
+          in-flow clock button always fit the top row without clipping. */}
+      <span className="hidden min-[400px]:inline text-[10px] sm:text-[11px] font-mono uppercase tracking-widest text-frost">{label}</span>
+      <div className="h-1.5 w-10 shrink-0 overflow-hidden rounded-full bg-obsidian sm:w-20 md:w-24 lg:w-28 xl:w-32">
         <div
           className="h-full rounded-full bg-gradient-to-r from-ember to-rose-400"
           style={{ width: `${pct}%` }}

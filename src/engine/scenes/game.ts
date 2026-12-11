@@ -99,6 +99,8 @@ export class GameScene extends Phaser.Scene {
   private _lastBand = -1;
   /** Real-ms accumulator for periodic world-clock persistence (Sleep & Wait). */
   private _clockPersistMs = 0;
+  /** Sleep & Wait: active time-lapse state — the clock races to the target hour. */
+  private readonly _lapse = { totalHours: 0, consumed: 0, totalMs: 0, elapsedMs: 0 };
 
   /** Viewport size, set once in create() and reused by the respawn callback. */
   private viewW = 0;
@@ -112,12 +114,6 @@ export class GameScene extends Phaser.Scene {
   preload() {}
 
   async create() {
-    this.add.text(400, 60, "The Obsidian Path", {
-      fontFamily: "monospace",
-      fontSize: "24px",
-      color: "#e7d9c7",
-    }).setOrigin(0.5);
-
     // Centered viewport; dimensions are runtime-only in this sandbox's bundled
     // types, so we read them once here and pass them to the systems.
     const size = this.viewportSize();
@@ -204,12 +200,13 @@ export class GameScene extends Phaser.Scene {
     // point lights) affect them. HUD chrome and overlays stay unlit.
     this.lighting.lightify(this.player.spriteObject);
 
-    this.terrain = new TerrainSystem(size.w, size.h);
-    // Terrain tiles are destroyed and recreated every frame, so the pipeline
-    // must be applied at tile-generation time — set once here, consumed by
-    // every tile the terrain system builds (no-op while the pipeline is off).
+    // Terrain paints the biome grid around the player every frame. It is a
+    // plain scene-bound system (NOT a standalone Phaser.Scene — those are only
+    // booted by the Phaser manager and have no display list of their own).
+    this.terrain = new TerrainSystem(this);
+    // Ambient light (Phase A) reaches the ground through the Light2D pipeline;
+    // set once here, consumed by every tile the terrain system paints.
     if (this.lighting.active) this.terrain.tilePipeline = "Light2D";
-    this.terrain.create();
 
     // Drive the combat loop every frame (enemy chase/strike/reap/loot). Fires a
     // "hit" flourish when an enemy dies via the onKill callback below.
@@ -352,33 +349,41 @@ export class GameScene extends Phaser.Scene {
     // Pass the run's inventory reader so recordDeath() can snapshot the build.
     this.gameManager.bind(this.player, this.combat, onRespawn, InventoryStore.getInstance());
 
-    // Restart the run on a click (e.g. clicking "YOU DIED").
+    // Restart the run on a tap/click — but ONLY while the death beat is up.
+    // (Previously every click anywhere called respawn(), which silently
+    // restored vitality mid-run; touch controls also tap the screen constantly.)
     this.input.on("pointerdown", () => {
-      void this.gameManager.respawn();
+      if (this.gameManager.isGameOver) void this.gameManager.respawn();
     });
 
     // Death beat overlay: shown while the player is dead, hidden once respawned.
+    // Screen-space (scrollFactor 0) and re-centered in update(), so it lands
+    // mid-screen no matter where in the world the player fell.
     this.deathText = this.add.text(0, 0, "YOU DIED", {
       fontFamily: "monospace",
       fontSize: "40px",
       color: "#d94f3d",
       align: "center",
-    }).setOrigin(0.5).setDepth(20);
+    }).setOrigin(0.5).setDepth(20).setScrollFactor(0);
 
     // Tear down the feedback system when this scene is destroyed.
     this.events.on("destroy", () => this.effects.destroy());
   }
 
   update(_time: number, delta: number): void {
+    // Defensive guard: if create() ever aborts early (missing subsystems),
+    // update() must stay a no-op instead of throwing every frame.
+    if (!this.player || !this.combat || !this.terrain || !this.gameManager) return;
+
     // Move the player first — enemies resolve their chase direction from the
     // player's live position each frame, so it must advance before combat runs.
     // Skipped during a hit-stop window (see isFrozen) so impacts read as weight:
     // movement and strikes freeze for 45–100ms while shake/flash still decay.
     if (!this.effects.isFrozen()) {
-      // Advance the combat loop first — enemies chase/strike/reap/loot from here,
-      // and enemy strikes apply contact damage to the player. Runs before the
-      // player's own update so a swing can land on foes at their live positions.
-      this.combat.update(delta / 1000);
+      // The player advances first; the GameManager then drives the combat loop
+      // (it owns enemy chase/strike/reap/loot and the death transition). It is
+      // the SOLE combat updater — calling combat.update() here as well used to
+      // run the whole enemy simulation twice per frame (double-speed monsters).
       this.player.update(delta / 1000);
       this.gameManager.update(delta / 1000);
 
@@ -390,9 +395,12 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    // Recompute joystick/button anchors from the live viewport every frame so
-    // touch controls stay on-screen across rotation/resize (RESIZE scale mode).
-    if (this.touch) this.touch.resize(this.touch.options);
+    // Keep the on-screen touch controls glued to the live viewport (RESIZE
+    // scale mode): cheap no-op unless the dimensions actually changed.
+    if (this.touch) {
+      const vp = this.viewportSize();
+      this.touch.resize(vp.w, vp.h);
+    }
 
     // Decay shake + fade flash overlay each frame.
     const now = (this.scene as unknown as { time?: { now: number } }).time?.now ?? 0;
@@ -406,6 +414,11 @@ export class GameScene extends Phaser.Scene {
     // the world keeps its own hours (Phase A hook for future NPC/monster
     // schedules via onPhaseChange).
     this.lighting.update(delta);
+
+    // Sleep & Wait time-lapse: while a rest/wait is playing out, the sky clock
+    // races ahead toward the target hour (phase/day hooks fire as boundaries
+    // cross, so light, veil, aggression, and HUD all stay in sync).
+    this.updateTimeLapse(delta);
 
     // Push the sky clock into the GameManager so the React HUD renders the
     // "Day X • HH:MM" readout + phase from its polled snapshot.
@@ -470,8 +483,10 @@ export class GameScene extends Phaser.Scene {
     this.terrain.renderBiomeTiles(p.x, p.y);
 
     // Toggle the death overlay: refresh its floor readout and show while dead,
-    // hide once respawned.
+    // hide once respawned. Screen-space text, so re-center it on the viewport.
     if (this.deathText) {
+      const vp = this.viewportSize();
+      this.deathText.setPosition(vp.w / 2, vp.h * 0.42);
       this.deathText.setText("YOU DIED\nFloor " + this.gameManager.floor);
       this.deathText.setAlpha(this.gameManager.isGameOver ? 1 : 0);
     }
@@ -646,6 +661,35 @@ export class GameScene extends Phaser.Scene {
   }
 
   /**
+   * Begin the Sleep & Wait time-lapse: instead of snapping the clock to the
+   * target hour, the sky races there over a couple of real seconds so the
+   * player watches day turn to night (or night to dawn) as they wait.
+   */
+  private startTimeLapse(hours: number): void {
+    this._lapse.totalHours = hours;
+    this._lapse.consumed = 0;
+    // ~120ms of real time per game hour, clamped so a 1h wait still reads as
+    // a motion and a 24h wait doesn't drag on forever.
+    this._lapse.totalMs = Phaser.Math.Clamp(hours * 120, 800, 3000);
+    this._lapse.elapsedMs = 0;
+  }
+
+  /**
+   * Advance the active time-lapse by `deltaMs` of real time. Feeds fractional
+   * hours into LightingSystem.advanceHours(), which fires the phase/day hooks
+   * exactly as a normal fast-forward would — only spread across frames.
+   */
+  private updateTimeLapse(deltaMs: number): void {
+    const l = this._lapse;
+    if (l.totalHours <= 0 || l.consumed >= l.totalHours) return;
+    l.elapsedMs = Math.min(l.totalMs, l.elapsedMs + deltaMs);
+    const target = l.totalHours * (l.elapsedMs / l.totalMs);
+    const step = target - l.consumed;
+    l.consumed = target;
+    if (step > 0) this.lighting.advanceHours(step);
+  }
+
+  /**
    * Handle a rest/wait request from the React Rest modal (`obsidian-rest`
    * event, detail `{ hours }`). The rules live in restSystem.ts; this is the
    * scene's slice of the payoff:
@@ -653,9 +697,10 @@ export class GameScene extends Phaser.Scene {
    * 1. **Combat check** — refuse while any hostile enemy is alive.
    * 2. **Ambush roll** — Veil-corrupted ground can interrupt the rest and
    *    spawn ambushers at the player's position.
-   * 3. **Clock fast-forward** — `advanceHours()` fires onPhaseChange/onDayChange
-   *    as it crosses boundaries, so the ambient light, shadow veil, night
-   *    aggression, and zone glow all sync immediately.
+   * 3. **Clock time-lapse** — the sky races to the target hour over a few
+   *    real seconds; `advanceHours()` fires onPhaseChange/onDayChange as it
+   *    crosses boundaries, so the ambient light, shadow veil, night
+   *    aggression, and zone glow all sync while the hours fly by.
    * 4. **Heal** — night sleep recovers far faster than a daytime wait (the
    *    window's night fraction blends the two rates).
    *
@@ -691,10 +736,13 @@ export class GameScene extends Phaser.Scene {
       return;
     }
 
-    // 3. Fast-forward the clock (phase/day hooks fire as boundaries cross).
+    // 3. Start the time-lapse — the sky clock races from the current hour to
+    //    the target over a couple of real seconds (onPhaseChange/onDayChange
+    //    fire as boundaries cross, so lighting, veil, aggression, and the HUD
+    //    clock all stay in sync while the hours fly by).
     const startHour = this.lighting.hour;
     const nightFrac = nightFractionOfWindow(startHour, hours);
-    this.lighting.advanceHours(hours);
+    this.startTimeLapse(hours);
     this.persistClock();
 
     // 4. Heal — blended day-wait trickle vs night-sleep rate.

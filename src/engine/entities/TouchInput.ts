@@ -21,25 +21,68 @@ export interface TouchControlOptions {
   };
 }
 
+type ButtonName = "attack" | "dodge" | "inventory";
+
+const noop = (): void => {};
+const noopVec = (_v: Phaser.Math.Vector2 | null): void => {};
+
 /**
- * Decoupled touch controller. Owns no game objects — it only reads pointer
- * coordinates and relays intent to the game through `callbacks`. Anchors are
- * computed in screen space so they stay on-screen across rotations/resizes,
- * which is what makes a PWA feel native on mobile. The owning scene calls
- * wire() once (to receive callbacks) and resize() whenever the viewport changes.
+ * On-screen touch controls: a virtual joystick (bottom-left) plus three action
+ * buttons (bottom-right), drawn as real Phaser graphics so they are visible on
+ * every phone — the previous version listened for pointers but rendered
+ * nothing, which read as "no mobile controls" to the player.
+ *
+ * Design notes:
+ * - **Screen space**: everything is pinned with `scrollFactor(0)` at a depth
+ *   above the lighting shadow-mask, so the controls never drift with the
+ *   camera and stay readable through the night veil.
+ * - **Touch-only**: handlers ignore mouse/pen pointers (`pointer.wasTouch`),
+ *   so desktop clicks keep their meaning (e.g. the death-screen restart) and
+ *   no phantom D-pad appears on a desktop browser. The controls reveal
+ *   themselves on coarse-pointer devices immediately, and on touch-capable
+ *   laptops after the first touch.
+ * - **Multi-touch safe**: the joystick tracks one pointer id while a second
+ *   finger can tap attack/dodge without disturbing movement.
+ * - **Decoupled**: like the rest of the engine, intent leaves through the
+ *   callbacks object — no React, no direct scene access.
  */
 export class TouchInput {
   private readonly opts: TouchControlOptions;
-  private readonly cb: Required<TouchCallbacks>;
+  private cb: Required<TouchCallbacks>;
+
+  private scene: Phaser.Scene | null = null;
+  private gfx: Phaser.GameObjects.Graphics | null = null;
+
+  /** Screen-space layout, recomputed on resize(). */
   private joyX = 0;
   private joyY = 0;
   private joyR = 0;
+  private readonly attackBtn = { x: 0, y: 0, r: 0 };
+  private readonly dodgeBtn = { x: 0, y: 0, r: 0 };
+  private readonly invBtn = { x: 0, y: 0, r: 0 };
+  private lastW = -1;
+  private lastH = -1;
+
+  /** Joystick drag state: which pointer owns it, and the knob's offset. */
+  private joyPointerId: number | null = null;
+  private knobX = 0;
+  private knobY = 0;
+
+  /** Button press feedback, keyed by the pointer id that pressed it. */
+  private readonly pressedBy = new Map<number, ButtonName>();
+
+  /** Visibility gate: coarse pointer => show now; touch laptops => first touch. */
+  private everTouched = false;
+  private visible = false;
 
   constructor(opts: TouchControlOptions, callbacks: TouchCallbacks) {
     this.opts = opts;
-    // Defaults that ignore their arguments until wire() swaps in real closures.
-    this.cb = { move: (_v) => {}, attack: () => {}, dodge: () => {}, inventory: () => {} };
-    this.wire(callbacks);
+    this.cb = {
+      move: callbacks.move ?? noopVec,
+      attack: callbacks.attack ?? noop,
+      dodge: callbacks.dodge ?? noop,
+      inventory: callbacks.inventory ?? noop,
+    };
   }
 
   /** Public read-only view of the control layout (joystick + button anchors). */
@@ -47,118 +90,291 @@ export class TouchInput {
     return this.opts;
   }
 
-  /** Attach pointer listeners and compute initial joystick/button anchors. */
-  bind(scene: Phaser.Scene): void {
-    const input = scene.input;
-    input.on("pointerdown", (p: Phaser.Input.Pointer) => this.handleDown(p));
-    input.on("pointermove", (p: Phaser.Input.Pointer) => this.handleMove(p));
-    input.on("pointerup", () => this.handleUp());
-    this.relayAnchors();
-  }
-
-  /** Replace the action callbacks with fresh closures. */
+  /** Replace the action callbacks (missing keys keep their previous handler). */
   wire(callbacks: TouchCallbacks): void {
-    this.cb.move = (_v) => {};
-    this.cb.attack = () => {};
-    this.cb.dodge = () => {};
-    this.cb.inventory = () => {};
+    if (callbacks.move) this.cb.move = callbacks.move;
+    if (callbacks.attack) this.cb.attack = callbacks.attack;
+    if (callbacks.dodge) this.cb.dodge = callbacks.dodge;
+    if (callbacks.inventory) this.cb.inventory = callbacks.inventory;
   }
 
-  /** Recompute joystick/button anchors from the current viewport size. */
-  resize(opts: TouchControlOptions): void {
-    const w = opts.joystick.x ?? 0;
-    const h = opts.joystick.y ?? 0;
-    if (w <= 0 || h <= 0) return;
+  /**
+   * Attach the visible controls + pointer listeners to the given scene and
+   * compute the initial layout from the live viewport.
+   */
+  bind(scene: Phaser.Scene): void {
+    this.scene = scene;
 
-    // Left third of the screen hosts the joystick.
-    this.opts.joystick.x = Math.min(w * 0.28, w - 48);
-    this.opts.joystick.y = Math.min(h * 0.5, h - 96);
-    this.opts.joystick.radius = Math.max(48, Math.min(w, h) * 0.16);
+    // Persistent graphics layer: screen-space (never scrolls with the camera),
+    // depth 18 — above the night shadow-mask (15) so the controls stay crisp,
+    // below the death banner (20).
+    this.gfx = scene.add
+      .graphics()
+      .setDepth(18)
+      .setScrollFactor(0);
 
-    // Right third hosts the action buttons (portrait stacks them).
-    const bx = Math.min(w * 0.72, w - 48);
-    if (opts.buttons.attack) opts.buttons.attack.x = bx;
-    if (opts.buttons.dodge) opts.buttons.dodge.x = bx;
-    if (opts.buttons.inventory) opts.buttons.inventory.x = bx;
+    // Kill browser gesture handling over the canvas (scroll/zoom/pull-refresh)
+    // so drags always reach the joystick. The React container sets the same
+    // property on its wrapper; this covers the canvas element itself.
+    scene.game.canvas.style.touchAction = "none";
 
-    this.relayAnchors();
+    const input = scene.input;
+    input.on("pointerdown", this.handleDown, this);
+    input.on("pointermove", this.handleMove, this);
+    input.on("pointerup", this.handleUp, this);
+    input.on("pointerupoutside", this.handleUp, this);
+
+    // Show immediately on touch-first devices; desktop stays clean.
+    this.visible = this.detectCoarsePointer();
+    this.resize(scene.scale.width, scene.scale.height);
   }
 
-  private relayAnchors(): void {
-    const j = this.opts.joystick;
-    if (!j.x || !j.y) return; // no joystick configured → ignore touch movement
-    this.joyX = j.x;
-    this.joyY = j.y;
-    this.joyR = j.radius ?? 0;
+  /**
+   * Recompute the joystick/button anchors from the live viewport size. Cheap
+   * no-op when nothing changed, so the scene can call this every frame safely.
+   */
+  resize(w: number, h: number): void {
+    if (w <= 0 || h <= 0 || (w === this.lastW && h === this.lastH)) return;
+    this.lastW = w;
+    this.lastH = h;
+
+    const m = Math.min(w, h);
+
+    // Joystick: bottom-left, sized relative to the short edge so it scales
+    // from small phones to tablets without clipping.
+    this.joyR = Phaser.Math.Clamp(m * 0.13, 44, 72);
+    this.opts.joystick.x = this.joyX = Math.max(this.joyR + 16, w * 0.14);
+    this.opts.joystick.y = this.joyY = h - this.joyR - 84;
+    this.opts.joystick.radius = this.joyR;
+
+    // Action cluster: bottom-right. Attack is the big primary button; dodge
+    // sits up-left of it; inventory (bag) stacks above attack.
+    const ar = Phaser.Math.Clamp(m * 0.09, 30, 46);
+    if (this.opts.buttons.attack) {
+      this.attackBtn.x = this.opts.buttons.attack.x = w - ar - 20;
+      this.attackBtn.y = this.opts.buttons.attack.y = h - ar - 60;
+      this.attackBtn.r = ar;
+    }
+
+    const dr = Math.round(ar * 0.78);
+    if (this.opts.buttons.dodge) {
+      this.dodgeBtn.x = this.opts.buttons.dodge.x = w - ar * 2 - dr - 38;
+      this.dodgeBtn.y = this.opts.buttons.dodge.y = h - dr - 88;
+      this.dodgeBtn.r = dr;
+    }
+
+    const ir = Math.round(ar * 0.6);
+    if (this.opts.buttons.inventory) {
+      this.invBtn.x = this.opts.buttons.inventory.x = w - ar - 20;
+      this.invBtn.y = this.opts.buttons.inventory.y = h - ar * 2 - ir - 96;
+      this.invBtn.r = ir;
+    }
+
+    this.redraw();
   }
+
+  /** Tear down graphics + listeners (scene destruction also does this). */
+  destroy(): void {
+    const input = this.scene?.input;
+    if (input) {
+      input.off("pointerdown", this.handleDown, this);
+      input.off("pointermove", this.handleMove, this);
+      input.off("pointerup", this.handleUp, this);
+      input.off("pointerupoutside", this.handleUp, this);
+    }
+    this.gfx?.destroy();
+    this.gfx = null;
+    this.scene = null;
+  }
+
+  // --- pointer handling ------------------------------------------------------
 
   private handleDown(p: Phaser.Input.Pointer): void {
-    const dx = p.x - this.joyX!;
-    const dy = p.y - this.joyY!;
-    if (this.withinCircle(dx, dy, this.joyR)) {
-      // Start a drag on the joystick center.
-      this.cb.move(new Phaser.Math.Vector2(1, 0));
-    } else if (this.hitButton(p.x, p.y, this.opts.buttons)) {
-      // A tap landed on an action button → fire it once.
+    // Mouse/pen belong to the desktop path (keyboard + click-to-restart);
+    // the touch layer only listens to real touches.
+    if (!p.wasTouch) return;
+    if (!this.everTouched) {
+      this.everTouched = true;
+      this.visible = true; // touch-capable laptop: reveal the controls now
+    }
+    if (!this.visible) return;
+
+    // Buttons first — they sit clear of the joystick zone, so order is safe.
+    if (this.hitButton(p, this.attackBtn, "attack")) return;
+    if (this.hitButton(p, this.dodgeBtn, "dodge")) return;
+    if (this.hitButton(p, this.invBtn, "inventory")) return;
+
+    // Joystick: generous grab zone (1.6x the drawn radius) so a thumb landing
+    // anywhere near the stick starts a drag instead of a dead tap.
+    const dx = p.x - this.joyX;
+    const dy = p.y - this.joyY;
+    const grab = this.joyR * 1.6;
+    if (dx * dx + dy * dy <= grab * grab && this.joyPointerId === null) {
+      this.joyPointerId = p.id;
+      this.setKnob(dx, dy);
+      this.emitMove();
+      this.redraw();
     }
   }
 
   private handleMove(p: Phaser.Input.Pointer): void {
-    const dx = p.x - this.joyX!;
-    const dy = p.y - this.joyY!;
-    if (!this.withinCircle(dx, dy, this.joyR)) return;
-    // Normalize to a unit vector so movement speed is independent of drag length.
-    let len = Math.hypot(dx, dy);
-    if (len === 0) {
+    if (this.joyPointerId === null || p.id !== this.joyPointerId) return;
+    this.setKnob(p.x - this.joyX, p.y - this.joyY);
+    this.emitMove();
+    this.redraw();
+  }
+
+  private handleUp(p: Phaser.Input.Pointer): void {
+    let changed = false;
+    if (this.joyPointerId !== null && p.id === this.joyPointerId) {
+      this.joyPointerId = null;
+      this.knobX = 0;
+      this.knobY = 0;
       this.cb.move(null);
-      return;
+      changed = true;
     }
-    const nx = dx / len;
-    const ny = dy / len;
-    this.cb.move(new Phaser.Math.Vector2(nx, ny));
+    const pressed = this.pressedBy.get(p.id);
+    if (pressed) {
+      this.pressedBy.delete(p.id);
+      changed = true;
+    }
+    if (changed) this.redraw();
   }
 
-  private handleUp(): void {
-    // Release the joystick.
-    this.cb.move(null);
+  // --- joystick math ---------------------------------------------------------
+
+  /** Clamp the knob inside the base ring and remember its offset. */
+  private setKnob(dx: number, dy: number): void {
+    const max = this.joyR * 0.85;
+    const len = Math.hypot(dx, dy);
+    if (len <= max || len === 0) {
+      this.knobX = dx;
+      this.knobY = dy;
+    } else {
+      this.knobX = (dx / len) * max;
+      this.knobY = (dy / len) * max;
+    }
   }
 
-  /** True when (x,y) is within `radius` of the joystick center. */
-  private withinCircle(x: number, y: number, radius?: number): boolean {
-    const r = radius ?? 0;
-    return x * x + y * y <= r * r;
+  /** Emit the normalized drag vector (full deflection at 85% of the radius). */
+  private emitMove(): void {
+    const max = this.joyR * 0.85;
+    const v = new Phaser.Math.Vector2(this.knobX / max, this.knobY / max);
+    if (v.length() > 1) v.normalize();
+    this.cb.move(v);
   }
 
-  /** True when (x,y) is inside any configured action button. */
-  private hitButton(
-    x: number,
-    y: number,
-    buttons: TouchControlOptions["buttons"]
-  ): boolean {
-    for (const [name, btn] of Object.entries(buttons)) {
-      if (!btn || !isFinite(btn.x) || !isFinite(btn.y)) continue;
-      const dx = x - btn.x!;
-      const dy = y - btn.y!;
-      const r2 = this.opts.joystick.radius * this.opts.joystick.radius;
-      if (dx * dx + dy * dy <= r2) {
-        this.press(name);
-        return true;
-      }
+  // --- buttons ---------------------------------------------------------------
+
+  /** True (and fires the callback) when the pointer landed inside the button. */
+  private hitButton(p: Phaser.Input.Pointer, btn: { x: number; y: number; r: number }, name: ButtonName): boolean {
+    const dx = p.x - btn.x;
+    const dy = p.y - btn.y;
+    // Slightly forgiving hit radius (1.15x) for small thumbs.
+    const r = btn.r * 1.15;
+    if (dx * dx + dy * dy > r * r) return false;
+    this.pressedBy.set(p.id, name);
+    if (name === "attack") this.cb.attack();
+    else if (name === "dodge") this.cb.dodge();
+    else this.cb.inventory();
+    this.redraw();
+    return true;
+  }
+
+  private isPressed(name: ButtonName): boolean {
+    for (const pressed of this.pressedBy.values()) {
+      if (pressed === name) return true;
     }
     return false;
   }
 
-  private press(name: string): void {
-    switch (name) {
-      case "attack":
-        this.cb.attack();
-        break;
-      case "dodge":
-        this.cb.dodge();
-        break;
-      case "inventory":
-        this.cb.inventory();
-        break;
+  // --- rendering -------------------------------------------------------------
+
+  private detectCoarsePointer(): boolean {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    try {
+      return window.matchMedia("(pointer: coarse)").matches;
+    } catch {
+      return false;
+    }
+  }
+
+  private redraw(): void {
+    const g = this.gfx;
+    if (!g) return;
+    g.clear();
+    if (!this.visible) return;
+
+    this.drawJoystick(g);
+    this.drawButton(g, this.attackBtn, 0xd94f3d, this.isPressed("attack"), "sword");
+    this.drawButton(g, this.dodgeBtn, 0x6b9fd8, this.isPressed("dodge"), "dash");
+    this.drawButton(g, this.invBtn, 0xffd166, this.isPressed("inventory"), "bag");
+  }
+
+  private drawJoystick(g: Phaser.GameObjects.Graphics): void {
+    const { joyX, joyY, joyR } = this;
+
+    // Base: dark translucent disc with a parchment ring.
+    g.fillStyle(0x0a0a0c, 0.3);
+    g.fillCircle(joyX, joyY, joyR);
+    g.lineStyle(2, 0xe7d9c7, 0.4);
+    g.strokeCircle(joyX, joyY, joyR);
+
+    // Inner guide ring (the knob's travel limit).
+    g.lineStyle(1, 0xe7d9c7, 0.18);
+    g.strokeCircle(joyX, joyY, joyR * 0.85);
+
+    // Knob: follows the finger, clamped inside the base.
+    g.fillStyle(0xe7d9c7, this.joyPointerId === null ? 0.4 : 0.6);
+    g.fillCircle(joyX + this.knobX, joyY + this.knobY, joyR * 0.42);
+    g.lineStyle(2, 0x0a0a0c, 0.5);
+    g.strokeCircle(joyX + this.knobX, joyY + this.knobY, joyR * 0.42);
+  }
+
+  private drawButton(
+    g: Phaser.GameObjects.Graphics,
+    btn: { x: number; y: number; r: number },
+    color: number,
+    pressed: boolean,
+    glyph: "sword" | "dash" | "bag",
+  ): void {
+    const { x, y, r } = btn;
+
+    // Disc: brighter while held.
+    g.fillStyle(color, pressed ? 0.6 : 0.32);
+    g.fillCircle(x, y, r);
+    g.lineStyle(2, 0xe7d9c7, pressed ? 0.8 : 0.5);
+    g.strokeCircle(x, y, r);
+
+    const ink = glyph === "bag" ? 0x241a06 : 0xf3e2ce; // dark ink on gold, light elsewhere
+    g.lineStyle(Math.max(2, r * 0.09), ink, 0.95);
+
+    if (glyph === "sword") {
+      // Blade + crossguard + pommel, pointing up.
+      g.lineBetween(x, y + r * 0.5, x, y - r * 0.55);
+      g.lineBetween(x - r * 0.32, y - r * 0.12, x + r * 0.32, y - r * 0.12);
+      g.fillStyle(ink, 0.95);
+      g.fillCircle(x, y + r * 0.55, r * 0.09);
+    } else if (glyph === "dash") {
+      // Double chevron — the classic "roll/dash" mark.
+      const c = r * 0.34;
+      g.beginPath();
+      g.moveTo(x - c, y - c);
+      g.lineTo(x + c * 0.4, y);
+      g.lineTo(x - c, y + c);
+      g.strokePath();
+      g.beginPath();
+      g.moveTo(x + c * 0.1, y - c);
+      g.lineTo(x + c * 1.5, y);
+      g.lineTo(x + c * 0.1, y + c);
+      g.strokePath();
+    } else {
+      // Bag: rounded body + handle arc.
+      g.fillStyle(ink, 0.95);
+      g.fillRoundedRect(x - r * 0.42, y - r * 0.12, r * 0.84, r * 0.62, r * 0.12);
+      g.beginPath();
+      g.arc(x, y - r * 0.12, r * 0.26, Math.PI, Math.PI * 2);
+      g.strokePath();
     }
   }
 }

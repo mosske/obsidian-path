@@ -203,8 +203,8 @@ export class Player {
 
     if (opts.touch) {
       this.touch = opts.touch;
-      this.touch.bind(scene); // pointer listeners + viewport-aware anchors
-      this.touch.resize(this.touch.options); // position anchors for the current viewport
+      this.touch.bind(scene); // pointer listeners + visible controls + anchors
+      this.touch.resize(scene.scale.width, scene.scale.height); // layout for the current viewport
       this.touch.wire({
         move: (v) => {
           this._touchDir = v ?? new Phaser.Math.Vector2(0, 0);
