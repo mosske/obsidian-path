@@ -16,6 +16,12 @@ export interface HudSnapshot {
   floor: number;
   /** Enemies destroyed across the current run. */
   kills: number;
+  /** In-game day count (1-based) — the classic RPG day counter. */
+  day: number;
+  /** Hour of day as a float (0 ≤ hour < 24) — feeds the HUD clock readout. */
+  hour: number;
+  /** Current day phase ("dawn" | "day" | "dusk" | "night"). */
+  phase: string;
 }
 
 interface RespawnResult {
@@ -52,6 +58,16 @@ export class GameManager {
   private lifetimeDeaths = 0;
   /** Guards against re-entering death handling for a single death event. */
   private _wasAlive = true;
+  /**
+   * World clock state — the scene (LightingSystem) is the source of truth and
+   * pushes day/hour/phase here every frame; snapshot() reads it for the HUD.
+   * Defaults to Day 1, 09:00 so the HUD renders sanely before the scene binds.
+   */
+  private clock: { day: number; hour: number; phase: string } = {
+    day: 1,
+    hour: 9,
+    phase: "day",
+  };
 
   get isGameOver(): boolean {
     return !this.player.isAlive;
@@ -148,6 +164,11 @@ export class GameManager {
     SaveManager.saveRun(slot, record);
   }
 
+  /** The scene pushes the sky clock (LightingSystem) here each frame. */
+  public setClock(day: number, hour: number, phase: string): void {
+    this.clock = { day, hour, phase };
+  }
+
   /** Current HUD-relevant state as a plain object. */
   snapshot(): HudSnapshot {
     return {
@@ -156,6 +177,9 @@ export class GameManager {
       threats: this.combat.aliveCount,
       floor: this.floor,
       kills: this.combat.getKills(),
+      day: this.clock.day,
+      hour: this.clock.hour,
+      phase: this.clock.phase,
     };
   }
 }

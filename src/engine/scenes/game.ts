@@ -18,6 +18,14 @@ import {
 } from "../gameState/stats";
 import { AudioManager } from "../systems/AudioManager";
 import { BIOME_AMBIENT_TINTS, LightingSystem, type DayPhase } from "../systems/LightingSystem";
+import { SaveManager } from "../systems/saveManager";
+import {
+  canRest,
+  CANNOT_REST_MESSAGE,
+  nightFractionOfWindow,
+  restAmbushChance,
+  restHealFor,
+} from "../systems/restSystem";
 import { LightSourceRegistry } from "../systems/LightSourceRegistry";
 import { OcclusionSystem, OPEN_WORLD } from "../systems/OcclusionSystem";
 import { ShadowMaskSystem } from "../systems/ShadowMaskSystem";
@@ -89,6 +97,8 @@ export class GameScene extends Phaser.Scene {
   /** Last biome key / depth band seen, so harshness re-evaluates on transitions. */
   private _lastBiome: string | null = null;
   private _lastBand = -1;
+  /** Real-ms accumulator for periodic world-clock persistence (Sleep & Wait). */
+  private _clockPersistMs = 0;
 
   /** Viewport size, set once in create() and reused by the respawn callback. */
   private viewW = 0;
@@ -125,6 +135,12 @@ export class GameScene extends Phaser.Scene {
     // Light2D pipeline; on Canvas renderers it degrades gracefully to an unlit
     // world with a still-ticking clock (schedules keep working).
     this.lighting = new LightingSystem(this);
+
+    // Sleep & Wait: restore the persisted world clock (exact day + hour) so a
+    // saved game resumes at the time it was saved at. Legacy saves (no clock)
+    // simply start at the default morning hour on Day 1.
+    const savedClock = SaveManager.loadClock();
+    if (savedClock) this.lighting.setTime(savedClock.hour, savedClock.day);
 
     // Point-light registry (Lighting Phase B). Inherits the pipeline's live
     // state from LightingSystem: on Canvas renderers it keeps bookkeeping only.
@@ -166,7 +182,21 @@ export class GameScene extends Phaser.Scene {
         phase === "night" ? 1.45 : phase === "dusk" || phase === "dawn" ? 1.15 : 1;
       this.combat.setNightAggression(nightMult);
       this.retintZoneGlow(this._lastBiome, phase);
+      // Every phase shift persists the world clock — cheap, and it means a
+      // tab closed mid-night still restores within an hour of truth.
+      this.persistClock();
     };
+    // Crossing midnight bumps the day count — persist that immediately too.
+    this.lighting.onDayChange = () => this.persistClock();
+
+    // Sleep & Wait system: the React Rest modal dispatches `obsidian-rest`
+    // with a wait duration; the scene owns the rules (combat check, ambush
+    // roll, heal, clock fast-forward) and reports the outcome back via
+    // `obsidian-rest-result` so the UI can toast it. Same decoupled-event
+    // pattern as the inventory toggle — the engine never imports React.
+    const onRest = (e: Event) => this.handleRestEvent(e);
+    window.addEventListener("obsidian-rest", onRest);
+    this.events.on("destroy", () => window.removeEventListener("obsidian-rest", onRest));
 
     this.player = new Player(this, { x: 0, y: 0, speed: 160, effects: this.effects });
     await this.player.init({ x: size.w / 2, y: size.h / 2 });
@@ -376,6 +406,22 @@ export class GameScene extends Phaser.Scene {
     // the world keeps its own hours (Phase A hook for future NPC/monster
     // schedules via onPhaseChange).
     this.lighting.update(delta);
+
+    // Push the sky clock into the GameManager so the React HUD renders the
+    // "Day X • HH:MM" readout + phase from its polled snapshot.
+    this.gameManager.setClock(
+      this.lighting.dayCount,
+      this.lighting.hour,
+      this.lighting.currentPhase,
+    );
+    // Persist the world clock periodically (~30s real time) so closing the
+    // tab mid-night still restores the right hour — phase changes alone would
+    // leave 12-hour gaps while night runs unbroken.
+    this._clockPersistMs += delta;
+    if (this._clockPersistMs >= 30_000) {
+      this._clockPersistMs = 0;
+      this.persistClock();
+    }
 
     // Point lights: reposition entity-following sources, animate flicker, and
     // re-evaluate the equipped weapon's light (gear swaps take effect a frame
@@ -590,6 +636,111 @@ export class GameScene extends Phaser.Scene {
     }).setOrigin(0.5).setDepth(12);
     t.setAlpha(1);
     this.tweens.add({ targets: t, y: this.player.y - 48, alpha: 0, duration: 600, onComplete: () => t.destroy() });
+  }
+
+  // --- Sleep & Wait (classic RPG rest system) ---------------------------------
+
+  /** Write the current sky clock (exact day + hour) into the save. */
+  private persistClock(): void {
+    SaveManager.saveClock({ day: this.lighting.dayCount, hour: this.lighting.hour });
+  }
+
+  /**
+   * Handle a rest/wait request from the React Rest modal (`obsidian-rest`
+   * event, detail `{ hours }`). The rules live in restSystem.ts; this is the
+   * scene's slice of the payoff:
+   *
+   * 1. **Combat check** — refuse while any hostile enemy is alive.
+   * 2. **Ambush roll** — Veil-corrupted ground can interrupt the rest and
+   *    spawn ambushers at the player's position.
+   * 3. **Clock fast-forward** — `advanceHours()` fires onPhaseChange/onDayChange
+   *    as it crosses boundaries, so the ambient light, shadow veil, night
+   *    aggression, and zone glow all sync immediately.
+   * 4. **Heal** — night sleep recovers far faster than a daytime wait (the
+   *    window's night fraction blends the two rates).
+   *
+   * The outcome is reported back via `obsidian-rest-result` for the UI toast.
+   */
+  private handleRestEvent(e: Event): void {
+    if (!this.combat || !this.player) return;
+    const hours = Number((e as CustomEvent).detail?.hours);
+    if (!Number.isFinite(hours) || hours <= 0 || hours > 24) return;
+
+    // 1. Combat check: no resting with hostiles alive.
+    if (!canRest(this.combat.aliveCount)) {
+      window.dispatchEvent(
+        new CustomEvent("obsidian-rest-result", {
+          detail: { ok: false, reason: CANNOT_REST_MESSAGE },
+        }),
+      );
+      return;
+    }
+
+    // 2. Ambush interrupt: dangerous (Veil-corrupted) biomes bite back.
+    const biome = this.combat.biomeAt(this.player.x, this.player.y) ?? null;
+    if (Math.random() < restAmbushChance(biome)) {
+      const count = 1 + Math.floor(Math.random() * 2);
+      void this.combat.spawnAmbushers(count);
+      this.ambushFeedback();
+      if (this.audio.enabled) this.audio.onSfx("harshness");
+      window.dispatchEvent(
+        new CustomEvent("obsidian-rest-result", {
+          detail: { ok: false, reason: "Ambushed! Your rest is interrupted." },
+        }),
+      );
+      return;
+    }
+
+    // 3. Fast-forward the clock (phase/day hooks fire as boundaries cross).
+    const startHour = this.lighting.hour;
+    const nightFrac = nightFractionOfWindow(startHour, hours);
+    this.lighting.advanceHours(hours);
+    this.persistClock();
+
+    // 4. Heal — blended day-wait trickle vs night-sleep rate.
+    const healed = restHealFor(hours, nightFrac);
+    this.player.currentVitality = Math.min(
+      this.player.maxVitality,
+      this.player.currentVitality + healed,
+    );
+    this.restFeedback(hours, nightFrac > 0.5, healed);
+
+    window.dispatchEvent(
+      new CustomEvent("obsidian-rest-result", {
+        detail: {
+          ok: true,
+          hours,
+          healed: Math.round(healed * 10) / 10,
+          slept: nightFrac > 0.5,
+        },
+      }),
+    );
+  }
+
+  /** Floating rest flourish: "Slept 8h (+1.5)" gold-white, or "Waited 2h". */
+  private restFeedback(hours: number, slept: boolean, healed: number): void {
+    if (!this.player) return;
+    const h = Math.round(hours * 10) / 10;
+    const label = `${slept ? "Slept" : "Waited"} ${h}h`;
+    const heal = Math.round(healed * 10) / 10;
+    const text = heal > 0 ? `${label}  +${heal}` : label;
+    const t = this.add.text(this.player.x, this.player.y - 28, text, {
+      fontFamily: "monospace",
+      fontSize: "20px",
+      color: slept ? "#9ecbff" : "#e7d9c7",
+    }).setOrigin(0.5).setDepth(12);
+    this.tweens.add({ targets: t, y: this.player.y - 56, alpha: 0, duration: 1100, onComplete: () => t.destroy() });
+  }
+
+  /** Red "Ambushed!" flourish when a rest is interrupted in a Veil biome. */
+  private ambushFeedback(): void {
+    if (!this.player) return;
+    const t = this.add.text(this.player.x, this.player.y - 28, "Ambushed!", {
+      fontFamily: "monospace",
+      fontSize: "24px",
+      color: "#d94f3d",
+    }).setOrigin(0.5).setDepth(12);
+    this.tweens.add({ targets: t, y: this.player.y - 56, alpha: 0, duration: 900, onComplete: () => t.destroy() });
   }
 
   /** Floating "LEVEL UP" flourish (gold) when a kill's XP crosses a threshold. */

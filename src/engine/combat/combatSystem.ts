@@ -155,6 +155,20 @@ export class CombatSystem {
     this.enemies = [];
   }
 
+  /**
+   * Spawn `count` ambushers at the player's position (the Rest system's
+   * interrupt payoff). Uses the local biome's pool — a ambush in the Veil
+   * wastes fields wastes' horrors — with the same depth scaling and night
+   * factor a normal spawn gets.
+   */
+  public async spawnAmbushers(count: number): Promise<void> {
+    const biomeKey = this.biomeAt(this.player.x, this.player.y) ?? "obsidian";
+    const key = pickEnemyKey(BIOME_POOL[biomeKey] ?? BIOME_POOL.obsidian);
+    for (let i = 0; i < count; i++) {
+      await this.spawnOne(key);
+    }
+  }
+
   /** Advance all enemies by `dt` seconds, then reap destroyed ones. */
   public update(dt: number): void {
     // Resolve a live melee swing against nearby foes first, so damage lands at

@@ -3,40 +3,46 @@ import * as Phaser from "phaser";
 /** Named phase of the day/night cycle, exposed for future NPC/monster schedules. */
 export type DayPhase = "dawn" | "day" | "dusk" | "night";
 
-/** One ambient keyframe: a point on the 0..1 day curve and its RGB multiplier. */
+/** One ambient keyframe: a point on the 24-hour clock and its RGB multiplier. */
 interface AmbientKeyframe {
-  /** Time-of-day position, 0..1 (0 = dawn, 0.5 = noon, wraps). */
-  t: number;
+  /** Hour of day (0..24; out-of-range values are wrap copies for midnight). */
+  h: number;
   /** Ambient RGB multipliers applied to every lit surface (0..1 each). */
   rgb: [number, number, number];
 }
 
 /**
- * Full day/night cycle length in real milliseconds. Four minutes per in-game
- * day keeps the cycle observable in a single play session without strobing.
+ * Full day/night cycle length in real milliseconds: **40 real minutes per
+ * in-game day** (classic-RPG pacing). Day (06:00–18:00) and night (18:00–06:00)
+ * each get 20 real minutes; one in-game hour is exactly 100 real seconds, so
+ * the HUD clock's minute hand visibly creeps (~4.2s per in-game minute).
  */
-const DEFAULT_DAY_LENGTH_MS = 240_000;
+const DEFAULT_DAY_LENGTH_MS = 2_400_000;
 
-/** Start mid-morning: the first impression of the world is daylight. */
-const DEFAULT_START_T = 0.3;
+/** Start at 09:00 on Day 1 — the first impression of the world is morning light. */
+const DEFAULT_START_HOUR = 9;
 
 /**
- * Ambient light curve. The Light2D shader multiplies every lit surface by the
- * ambient color (output = texture × tint × ambient), so these values act as
- * brightness/tint multipliers. Night bottoms out around 45% brightness with a
- * cool blue tint — clearly night, but terrain and characters stay readable
- * (the "crisp at night" pillar). Warm dawn/dusk tones echo the ember accent
- * without tinting the whole world orange.
+ * Ambient light curve, keyed by hour-of-day. The Light2D shader multiplies
+ * every lit surface by the ambient color (output = texture × tint × ambient),
+ * so these values act as brightness/tint multipliers. Night bottoms out around
+ * 45% brightness with a cool blue tint — clearly night, but terrain and
+ * characters stay readable (the "crisp at night" pillar). Warm dawn/dusk tones
+ * echo the ember accent without tinting the whole world orange.
+ *
+ * The list spans -2.5..29 so sampling can interpolate across midnight: hours
+ * are normalized into [5, 29) before lookup (see `sampleAmbient`).
  */
 const AMBIENT_KEYFRAMES: AmbientKeyframe[] = [
-  { t: 0.0, rgb: [0.93, 0.7, 0.5] }, // dawn — warm amber horizon
-  { t: 0.14, rgb: [1.0, 0.96, 0.88] }, // morning — soft warm white
-  { t: 0.5, rgb: [1.0, 1.0, 1.0] }, // noon — full brightness
-  { t: 0.7, rgb: [1.0, 0.87, 0.7] }, // golden hour
-  { t: 0.8, rgb: [0.8, 0.58, 0.48] }, // dusk — ember twilight
-  { t: 0.88, rgb: [0.45, 0.5, 0.64] }, // nightfall — cool blue
-  { t: 0.94, rgb: [0.42, 0.47, 0.62] }, // deep night (readability floor)
-  { t: 1.0, rgb: [0.93, 0.7, 0.5] }, // wrap back to dawn
+  { h: -2.5, rgb: [0.42, 0.47, 0.62] }, // (wrap) deep night before midnight
+  { h: 5, rgb: [0.93, 0.7, 0.5] }, // dawn — warm amber horizon
+  { h: 7.5, rgb: [1.0, 0.96, 0.88] }, // morning — soft warm white
+  { h: 12, rgb: [1.0, 1.0, 1.0] }, // noon — full brightness
+  { h: 15.5, rgb: [1.0, 0.87, 0.7] }, // golden hour
+  { h: 17.5, rgb: [0.8, 0.58, 0.48] }, // dusk — ember twilight
+  { h: 19, rgb: [0.45, 0.5, 0.64] }, // nightfall — cool blue
+  { h: 21.5, rgb: [0.42, 0.47, 0.62] }, // deep night (readability floor)
+  { h: 29, rgb: [0.93, 0.7, 0.5] }, // (wrap) dawn of the next day
 ];
 
 /**
@@ -52,17 +58,25 @@ export const BIOME_AMBIENT_TINTS: Record<string, [number, number, number]> = {
 };
 
 /**
- * Dynamic ambient lighting + sky clock (Lighting Phase A).
+ * Dynamic ambient lighting + classic-RPG sky clock (Lighting Phase A, revised).
  *
- * Two responsibilities, deliberately kept separate from the point-light work
- * that lands in Phases B/C:
+ * Three responsibilities, deliberately kept separate from the point-light work:
  *
- * 1. **SkyClock** — advances a 0..1 time-of-day value and maps it to a
- *    DayPhase, exposing `timeOfDay`/`currentPhase` plus an `onPhaseChange`
- *    callback that future NPC schedules, monster spawn tables, and town
- *    guards will hook into.
+ * 1. **SkyClock** — tracks a true 24-hour clock (`hour`, 00:00–23:59) and an
+ *    in-game **day count**, advancing a full cycle every 40 real minutes.
+ *    Time is stored internally as `t` (0..1, where 0 = midnight and hour =
+ *    t × 24) so wrapping arithmetic stays trivial. Maps to a DayPhase with
+ *    smooth dawn (06:00–08:00) and dusk (16:00–18:00) transitions inside the
+ *    user-facing day/night split of 06:00–18:00 / 18:00–06:00. Exposes
+ *    `onPhaseChange` — the schedule hook NPC routines, monster activity
+ *    windows, and merchant camping cycles will ride.
  *
- * 2. **Ambient controller** — drives Phaser's native Light2D pipeline ambient
+ * 2. **Fast-forward** — `advanceHours()` jumps the clock (the Sleep & Wait
+ *    system's engine-side primitive) and `setTime()` restores a saved clock.
+ *    Both re-fire `onPhaseChange` when the phase shifts, so lighting, the
+ *    shadow-mask veil, and night aggression sync immediately after a rest.
+ *
+ * 3. **Ambient controller** — drives Phaser's native Light2D pipeline ambient
  *    color (`scene.lights.setAmbientColor`), smoothly cycling dawn → day →
  *    dusk → night. Only game objects explicitly routed through `lightify()`
  *    are affected; HUD chrome, overlays, and floating text stay on the default
@@ -77,8 +91,10 @@ export class LightingSystem {
   private readonly scene: Phaser.Scene;
   private readonly dayLengthMs: number;
 
-  /** Time-of-day 0..1. 0 = dawn, 0.5 = noon; wraps every `dayLengthMs`. */
-  private t = DEFAULT_START_T;
+  /** Time-of-day 0..1. 0 = midnight (00:00), 0.5 = noon; wraps daily. */
+  private t = DEFAULT_START_HOUR / 24;
+  /** In-game day counter (1-based), persisted across saves. */
+  private _day = 1;
   /** Interpolated ambient RGB for the current time-of-day (biome-tinted). */
   private ambient: [number, number, number] = [1, 1, 1];
   /** Optional per-biome color bleed, multiplied into the ambient curve. */
@@ -91,12 +107,15 @@ export class LightingSystem {
   /** Fired once per phase transition — the schedule hook for future systems. */
   public onPhaseChange: ((phase: DayPhase, t: number) => void) | null = null;
 
+  /** Fired once each time the clock crosses midnight (day count increments). */
+  public onDayChange: ((day: number) => void) | null = null;
+
   constructor(scene: Phaser.Scene, dayLengthMs: number = DEFAULT_DAY_LENGTH_MS) {
     this.scene = scene;
     this.dayLengthMs = Math.max(1000, dayLengthMs);
     this.active = this.tryEnable();
-    this.ambient = this.tint(this.sampleAmbient(this.t));
-    this.phase = this.phaseFor(this.t);
+    this.ambient = this.tint(this.sampleAmbient(this.hour));
+    this.phase = this.phaseFor(this.hour);
     if (this.active) this.applyAmbient();
   }
 
@@ -118,19 +137,57 @@ export class LightingSystem {
    * regardless of hit-stop or pause states — the world keeps its own hours.
    */
   update(deltaMs: number): void {
-    this.t = (this.t + deltaMs / this.dayLengthMs) % 1;
-    this.ambient = this.tint(this.sampleAmbient(this.t));
+    this.advanceHours(deltaMs / (this.dayLengthMs / 24));
+  }
 
-    const next = this.phaseFor(this.t);
+  /**
+   * Fast-forward the clock by `hours` (the Sleep & Wait primitive). Wraps
+   * cleanly across midnight — each crossing increments the day count and
+   * fires `onDayChange` — then re-evaluates the phase, firing `onPhaseChange`
+   * once if the phase shifted (lighting, veil, and night aggression all sync
+   * on their existing hooks). Hours beyond 24 are allowed (multi-day rests).
+   */
+  advanceHours(hours: number): void {
+    if (!(hours > 0)) return;
+    this.t += hours / 24;
+    while (this.t >= 1) {
+      this.t -= 1;
+      this._day++;
+      this.onDayChange?.(this._day);
+    }
+    this.ambient = this.tint(this.sampleAmbient(this.hour));
+    const next = this.phaseFor(this.hour);
     if (next !== this.phase) {
       this.phase = next;
       this.onPhaseChange?.(next, this.t);
     }
-
     if (this.active) this.applyAmbient();
   }
 
-  /** Current time-of-day, 0..1 (0 = dawn, 0.5 = noon). For schedules + HUD. */
+  /**
+   * Restore a persisted clock (day + hour) without firing callbacks — used on
+   * load so a saved game resumes at the exact day and time it was saved at.
+   */
+  setTime(hour: number, day?: number): void {
+    const h = ((hour % 24) + 24) % 24;
+    this.t = h / 24;
+    if (day !== undefined && Number.isFinite(day) && day >= 1) this._day = Math.floor(day);
+    this.ambient = this.tint(this.sampleAmbient(this.hour));
+    this.phase = this.phaseFor(this.hour);
+    if (this.active) this.applyAmbient();
+  }
+
+  /** Current hour of day as a float (0 ≤ hour < 24). For the HUD clock. */
+  get hour(): number {
+    return this.t * 24;
+  }
+
+  /** Current in-game day count (1-based). For the HUD + persistence. */
+  get dayCount(): number {
+    return this._day;
+  }
+
+  /** Current time-of-day, 0..1 (0 = midnight, 0.5 = noon). Schedules + HUD. */
   get timeOfDay(): number {
     return this.t;
   }
@@ -174,12 +231,6 @@ export class LightingSystem {
     ];
   }
 
-  /** Current ambient color as a 0xRRGGBB number (HUD/debug reads). */
-  get ambientHex(): number {
-    const [r, g, b] = this.ambient;
-    return (Math.round(r * 255) << 16) | (Math.round(g * 255) << 8) | Math.round(b * 255);
-  }
-
   /**
    * Route a game object through the Light2D pipeline so ambient light (and,
    * in Phase B/C, point lights) affect it. No-op when the pipeline isn't
@@ -198,20 +249,32 @@ export class LightingSystem {
     this.scene.lights.setAmbientColor(this.ambientHex);
   }
 
-  /** Piecewise-linear interpolation across the ambient keyframe curve. */
-  private sampleAmbient(t: number): [number, number, number] {
+  /** Current ambient color as a 0xRRGGBB number (HUD/debug reads). */
+  get ambientHex(): number {
+    const [r, g, b] = this.ambient;
+    return (Math.round(r * 255) << 16) | (Math.round(g * 255) << 8) | Math.round(b * 255);
+  }
+
+  /**
+   * Piecewise-linear interpolation across the ambient keyframe curve. Hours
+   * are normalized into [5, 29) — i.e. "this morning through tomorrow's dawn"
+   * — so the midnight-crossing night segment interpolates without a seam.
+   */
+  private sampleAmbient(hour: number): [number, number, number] {
+    let h = ((hour % 24) + 24) % 24;
+    if (h < 5) h += 24; // wrap deep-night hours into the previous day's tail
     const frames = AMBIENT_KEYFRAMES;
     let a = frames[0];
     let b = frames[frames.length - 1];
     for (let i = 0; i < frames.length - 1; i++) {
-      if (t >= frames[i].t && t <= frames[i + 1].t) {
+      if (h >= frames[i].h && h <= frames[i + 1].h) {
         a = frames[i];
         b = frames[i + 1];
         break;
       }
     }
-    const span = b.t - a.t || 1;
-    const k = (t - a.t) / span;
+    const span = b.h - a.h || 1;
+    const k = (h - a.h) / span;
     return [
       a.rgb[0] + (b.rgb[0] - a.rgb[0]) * k,
       a.rgb[1] + (b.rgb[1] - a.rgb[1]) * k,
@@ -219,11 +282,26 @@ export class LightingSystem {
     ];
   }
 
-  /** Map time-of-day to a named phase (schedule hook granularity). */
-  private phaseFor(t: number): DayPhase {
-    if (t < 0.12) return "dawn";
-    if (t < 0.7) return "day";
-    if (t < 0.88) return "dusk";
-    return "night";
+  /**
+   * Map the 24-hour clock to a named phase. The user-facing split is exactly
+   * day 06:00–18:00 / night 18:00–06:00; dawn and dusk are transition
+   * windows carved out of the day (06:00–08:00 and 16:00–18:00).
+   */
+  private phaseFor(hour: number): DayPhase {
+    if (hour >= 18 || hour < 6) return "night";
+    if (hour < 8) return "dawn";
+    if (hour < 16) return "day";
+    return "dusk";
   }
+}
+
+/**
+ * Format an hour float as a 24-hour `HH:MM` string (the HUD clock readout).
+ * Exported so the React UI and any engine-side labels agree on one format.
+ */
+export function formatClockHour(hour: number): string {
+  const h = ((hour % 24) + 24) % 24;
+  const hh = Math.floor(h);
+  const mm = Math.floor((h - hh) * 60);
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }

@@ -35,6 +35,14 @@ export interface RunRecord {
 /** Named save slots (indexed by "1", "2", ...). */
 export const SAVE_SLOTS = ["1", "2", "3"] as const;
 
+/** The persisted world clock: exact in-game day + hour at save time. */
+export interface WorldClock {
+  /** 1-based in-game day count. */
+  day: number;
+  /** Hour of day as a float (0 ≤ hour < 24) — minutes survive the round-trip. */
+  hour: number;
+}
+
 /** Multi-slot save shape. version bumps whenever the schema changes. */
 export interface SaveData {
   version: number;
@@ -46,11 +54,28 @@ export interface SaveData {
   runsCompleted: number;
   /** Best floor reached (lifetime high) across every slot. */
   deepestFloor: number;
+  /**
+   * World clock snapshot (day + hour) — saved games restore the exact day
+   * and time they were saved at. Optional so legacy saves (v2 and older)
+   * load cleanly and simply start at the default morning hour.
+   */
+  time?: WorldClock;
   /** When the save was last written. */
   timestamp: string;
 }
 
-const SAVE_VERSION = 2;
+const SAVE_VERSION = 3;
+
+/** Validate/normalize a possibly-missing persisted clock into a WorldClock. */
+function normalizeClock(raw: unknown): WorldClock | undefined {
+  const c = raw as Partial<WorldClock> | undefined;
+  if (!c || typeof c !== "object") return undefined;
+  const day = Number(c.day);
+  const hour = Number(c.hour);
+  if (!Number.isFinite(day) || day < 1) return undefined;
+  if (!Number.isFinite(hour)) return undefined;
+  return { day: Math.floor(day), hour: ((hour % 24) + 24) % 24 };
+}
 
 /** Migrate a legacy single-slot save into the multi-slot schema if needed. */
 function migrate(raw: unknown): SaveData {
@@ -91,6 +116,9 @@ export class SaveManager {
           defaultSlot: parsed.defaultSlot ?? SAVE_SLOTS[0],
           runsCompleted: parsed.runsCompleted ?? 0,
           deepestFloor: parsed.deepestFloor ?? 0,
+          // Legacy saves (v2) simply lack `time` — they start at the default
+          // morning hour; v3+ restores the exact saved day + hour.
+          time: normalizeClock(parsed.time),
           timestamp: parsed.timestamp ?? new Date(0).toISOString(),
         };
       }
@@ -132,6 +160,29 @@ export class SaveManager {
   static loadRuns(): Record<string, RunRecord> {
     const data = SaveManager.load();
     return data?.slots ?? {};
+  }
+
+  /**
+   * Persist the world clock (exact day + hour) so a saved game restores the
+   * time of day it was saved at. Cheap merge-write: slots and lifetime stats
+   * are loaded first and written back untouched. Called by the scene on every
+   * phase change, periodically during play, and after every rest.
+   */
+  static saveClock(clock: WorldClock): void {
+    if (typeof window === "undefined") return;
+    const data = SaveManager.load() ?? migrate({});
+    data.time = normalizeClock(clock);
+    data.timestamp = new Date().toISOString();
+    try {
+      window.localStorage.setItem(SaveManager.KEY, JSON.stringify(data));
+    } catch {
+      /* storage full or blocked — non-fatal */
+    }
+  }
+
+  /** The persisted world clock, or null when no save exists yet. */
+  static loadClock(): WorldClock | null {
+    return SaveManager.load()?.time ?? null;
   }
 
   /** Remove a single slot (or the whole save if none given). */

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Compass, Download, Heart, Skull, Sparkles, User } from "lucide-react";
+import { Compass, Download, Heart, Moon, Skull, Sparkles, Sun, User } from "lucide-react";
 import { initGame } from "@/engine";
 import { getInstance } from "@/engine/gameState/gameManager";
 import { CharacterStore } from "@/engine/gameState/character";
@@ -10,6 +10,7 @@ import { HudPanel } from "@/components/ui/HudPanel";
 import { InventoryPanel } from "@/components/ui/InventoryPanel";
 import { CharacterSheet } from "@/components/ui/CharacterSheet";
 import { CharacterCreation } from "@/components/ui/CharacterCreation";
+import { RestModal } from "@/components/ui/RestModal";
 
 interface HudState {
   vitality: number;
@@ -17,9 +18,28 @@ interface HudState {
   threats: number;
   floor: number;
   kills: number;
+  /** In-game day count (1-based) — the classic RPG day counter. */
+  day: number;
+  /** Hour of day as a float (0 ≤ hour < 24) — drives the clock readout. */
+  hour: number;
+  /** Current day phase ("dawn" | "day" | "dusk" | "night"). */
+  phase: string;
 }
 
 const HUD_POLL_MS = 100; // ~10Hz is plenty for a bar readout
+
+/** Hour float -> 24-hour "HH:MM" (the HUD clock readout). */
+function clockText(hour: number): string {
+  const h = ((hour % 24) + 24) % 24;
+  const hh = Math.floor(h);
+  const mm = Math.floor((h - hh) * 60);
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+}
+
+/** "night" -> "Night" for the phase label. */
+function phaseLabel(phase: string): string {
+  return phase.charAt(0).toUpperCase() + phase.slice(1);
+}
 
 export default function GamePage() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -32,6 +52,9 @@ export default function GamePage() {
     threats: 0,
     floor: 0,
     kills: 0,
+    day: 1,
+    hour: 9,
+    phase: "day",
   });
 
   // Mount the Phaser game into the canvas container once the DOM is ready.
@@ -113,12 +136,71 @@ export default function GamePage() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  // --- Sleep & Wait (classic RPG rest system) ---------------------------------
+  // Tapping the HUD clock opens the Rest/Wait modal. Confirming dispatches the
+  // decoupled `obsidian-rest` event (the engine scene runs the combat check,
+  // ambush roll, heal, and clock fast-forward); the outcome comes back as
+  // `obsidian-rest-result`, which toasts here — same pattern as the inventory
+  // toggle, so the engine never imports React.
+  const [restOpen, setRestOpen] = useState(false);
+  const [restToast, setRestToast] = useState<{ msg: string; ok: boolean } | null>(null);
+  useEffect(() => {
+    function onResult(e: Event) {
+      const d = (e as CustomEvent).detail as
+        | { ok: boolean; reason?: string; healed?: number; slept?: boolean }
+        | undefined;
+      if (!d) return;
+      const msg = d.ok
+        ? `${d.slept ? "Slept" : "Waited"}${d.healed && d.healed > 0 ? ` · +${d.healed} vitality` : ""}`
+        : (d.reason ?? "Rest failed");
+      setRestToast({ msg, ok: d.ok });
+      window.setTimeout(() => setRestToast(null), 3500);
+    }
+    window.addEventListener("obsidian-rest-result", onResult);
+    return () => window.removeEventListener("obsidian-rest-result", onResult);
+  }, []);
+
   return (
     <div className="relative h-dvh w-dvw overflow-hidden bg-obsidian-deep">
       {/* Dedicated Phaser viewport: fills the viewport exactly in every
           orientation (RESIZE scale mode) and never scrolls or zooms over the
           game on touch — so taps always land on HUD buttons, not the page. */}
       <div ref={containerRef} className="absolute inset-0 touch-none select-none" />
+
+      {/* World clock readout — "Day X • HH:MM · Phase". Tapping it opens the
+          classic RPG Rest & Wait modal. Raised above the stat panels (z-20) so
+          it stays readable at every orientation, and pointer-interactive like
+          the other HUD chrome (it lives outside the pointer-events-none row). */}
+      <button
+        onClick={() => setRestOpen(true)}
+        title="Rest & Wait"
+        aria-label="Open rest and wait menu"
+        className="absolute left-1/2 top-2 z-20 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-md border border-ash/60 bg-pathstone/85 px-2.5 py-1.5 font-mono text-[10px] text-slate-200 backdrop-blur transition hover:bg-pathstone active:scale-95 sm:top-4 sm:text-xs"
+      >
+        {hud.phase === "night" ? (
+          <Moon className="h-3 w-3 text-sky-300" />
+        ) : (
+          <Sun className="h-3 w-3 text-amber-200" />
+        )}
+        <span>
+          Day {hud.day} · {clockText(hud.hour)}
+        </span>
+        <span className="hidden text-frost sm:inline">· {phaseLabel(hud.phase)}</span>
+      </button>
+
+      {/* Rest outcome toast — heals, waits, and ambush/combat-check failures
+          reported back by the engine via obsidian-rest-result. */}
+      {restToast && (
+        <div
+          className={`pointer-events-none absolute left-1/2 top-12 z-30 -translate-x-1/2 rounded-md border px-3 py-1.5 font-mono text-xs backdrop-blur sm:top-16 ${
+            restToast.ok
+              ? "border-emerald-500/40 bg-emerald-950/70 text-emerald-200"
+              : "border-red-500/40 bg-red-950/70 text-red-200"
+          }`}
+        >
+          {restToast.msg}
+        </div>
+      )}
 
       {/* Save + slot switcher (kept outside the pointer-events-none HUD wrapper so
           it stays interactive). Anchored bottom-left so it never overlaps either HUD
@@ -236,6 +318,23 @@ export default function GamePage() {
           Joystick + buttons on screen · tap Inventory for items
         </div>
       </div>
+
+      {/* Rest & Wait modal — opened by tapping the HUD clock. Centered sheet,
+          dim backdrop closes it; the live hud state feeds its clock preview
+          and the enemies-nearby lock. */}
+      {restOpen && (
+        <div className="pointer-events-auto absolute inset-0 z-31 flex items-center justify-center p-2 sm:p-4">
+          <div className="absolute inset-0 bg-slate-950/50 backdrop-blur-sm" onClick={() => setRestOpen(false)} />
+          <RestModal
+            className="relative w-[min(94vw,22rem)]"
+            day={hud.day}
+            hour={hud.hour}
+            phase={hud.phase}
+            threats={hud.threats}
+            onClose={() => setRestOpen(false)}
+          />
+        </div>
+      )}
 
       {/* Inventory panel (React, toggled by the HUD button). Rendered bottom-right
           and raised above the Phaser viewport + death overlay; a dim backdrop closes
