@@ -373,6 +373,36 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **Mobile camera hotfix — true player-centering + fresh New Game** — the
+  Z-Fold playtest exposed the real root cause behind "the world renders in the
+  bottom-right corner": M1's snap-follow wrote `camera.x/camera.y`, which are
+  the SCREEN-space viewport rectangle (the renderer's scissor), not the world
+  scroll — so the visible world got cropped into a corner strip and slid off
+  the canvas as the player moved. Fixed for good:
+  - `game.ts` update now writes `camera.scrollX/scrollY` — the camera's
+    WORLD-space view origin (verified against Phaser's `Camera.preRender`
+    source: `worldView.x === scrollX` at zoom 1, view center = scroll + half).
+    The viewport is now **perpetually dead-center on the player** every frame,
+    shake offsets included, and nothing (taps, drags, rotation) can pan it
+    away because scroll is rewritten each frame.
+  - `EffectSystem.renderFlash` re-anchored to the same world-space view
+    origin (it previously read `cam.x/cam.y` — it only looked correct while
+    the camera was broken).
+  - `ShadowMaskSystem` audited and confirmed correct as-is: `scrollFactor(0)`
+    at (0,0), canvas-synced resize, exact `worldView` mapping — the night veil
+    now lines up with the fixed camera.
+  - Canvas pinned to its container via CSS (`display:block; position:absolute;
+    inset:0; 100%×100%`) and the container div given the `phaser-container`
+    class it was missing (the touch-action rules never matched before).
+  - **New Game always starts fresh**: the persisted world clock is only
+    restored when booting into a save (pending-load intent peeked in
+    `create()`); any other boot calls the new `GameManager.resetRunState()`
+    (floor / lifetime deaths / death guard / turn / clock defaults), so no run
+    ever inherits a stale Day 2 or Floor counter. Also fixed a latent bug:
+    `respawn()` never re-armed the `_wasAlive` death guard, so only the first
+    death per session was recorded.
+  - Verified: full-repo typecheck 0 errors, `next build` green (`/` prerenders
+    as the static title shell, zero engine code on the server).
 - [x] **OVERHAUL M3b — Vendor shop + quest giver + starter quest (§2g)** — shipped:
   pure `QuestSystem` (`gameState/quests.ts`: one slot, slay-5-rats starter
   quest, auto-completion at count with +20 XP +25g, save-serializable payload,

@@ -24,3 +24,13 @@ export function consumePendingLoad(): string | null {
   pendingLoadId = null;
   return id;
 }
+
+/**
+ * Peek at the pending load intent WITHOUT clearing it. The scene's create()
+ * uses this early — before the end-of-create consumption — to decide whether
+ * it is booting into a save (restore the persisted world clock) or into a New
+ * Game (start fresh at the default morning hour on Day 1).
+ */
+export function peekPendingLoad(): string | null {
+  return pendingLoadId;
+}

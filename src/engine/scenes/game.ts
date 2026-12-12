@@ -20,7 +20,7 @@ import {
 import { AudioManager } from "../systems/AudioManager";
 import { BIOME_AMBIENT_TINTS, LightingSystem, type DayPhase } from "../systems/LightingSystem";
 import { SaveManager, type SavePayload, type SaveSlotRecord } from "../systems/saveManager";
-import { consumePendingLoad } from "../gameState/loadIntent";
+import { consumePendingLoad, peekPendingLoad } from "../gameState/loadIntent";
 import { getSettings } from "../gameState/settings";
 import {
   canRest,
@@ -155,10 +155,15 @@ export class GameScene extends Phaser.Scene {
     this.lighting = new LightingSystem(this);
 
     // Sleep & Wait: restore the persisted world clock (exact day + hour) so a
-    // saved game resumes at the time it was saved at. Legacy saves (no clock)
-    // simply start at the default morning hour on Day 1.
-    const savedClock = SaveManager.loadClock();
-    if (savedClock) this.lighting.setTime(savedClock.hour, savedClock.day);
+    // saved game resumes at the time it was saved at — but ONLY when booting
+    // into a save (the title's Load Game arms the pending-load intent before
+    // the scene exists). New Game must never inherit a stale clock: a fresh
+    // run always begins at Day 1, 09:00. Legacy saves (no clock) simply start
+    // at the default morning hour on Day 1.
+    if (peekPendingLoad()) {
+      const savedClock = SaveManager.loadClock();
+      if (savedClock) this.lighting.setTime(savedClock.hour, savedClock.day);
+    }
 
     // Settings (overhaul M2): the Settings screen's SFX preference is applied
     // at boot (the audio context itself resumes on the first user gesture).
@@ -532,11 +537,16 @@ export class GameScene extends Phaser.Scene {
 
     // Title-screen boot-time load (overhaul M2): if the Load Game flow picked
     // a save before the scene existed, restore it through the same path the
-    // in-game load event uses.
+    // in-game load event uses. Any other boot is a New Game: wipe the
+    // GameManager's run-scoped singleton state (floor, kills, turn, clock,
+    // death guard) so a fresh run can never inherit stale Day 2 / Floor 3
+    // values from a previous session.
     const pendingLoad = consumePendingLoad();
     if (pendingLoad) {
       const rec = SaveManager.getSave(pendingLoad);
       if (rec) void this.applySave(rec);
+    } else {
+      this.gameManager.resetRunState();
     }
 
     // Tear down the feedback system when this scene is destroyed.
@@ -636,14 +646,21 @@ export class GameScene extends Phaser.Scene {
     // the raycaster is inspectable now and provably correct when towns arrive.
     if (this._debugOcclusion) this.drawOcclusionDebug();
 
-    // Camera SNAP-follow (overhaul M1): the viewport is hard-centered on the
-    // player every frame — no drift, no lag, the world fills the screen and
-    // the character never slides around. Integer-rounded to keep the pixel
-    // art crisp, plus the shake offsets so impacts still read as feedback.
-    const cam = this.cameras.main as unknown as { x: number; y: number };
+    // Camera is ALWAYS player-centered (overhaul M1, mobile hotfix): the
+    // viewport perpetually tracks the hero dead-center as they walk, step, or
+    // get knocked around. scrollX/scrollY are the camera's WORLD-space view
+    // origin — Phaser's Camera.preRender() recomputes worldView/midPoint from
+    // them every frame (worldView.x === scrollX at zoom 1), and the render
+    // matrix translates the world by exactly that offset. (The old version
+    // wrote cam.x/cam.y instead — those are the SCREEN-space viewport
+    // rectangle used for scissoring, which shoved the visible world into the
+    // canvas's bottom-right corner and slid it off-screen as the player
+    // moved.) Integer-rounded for crisp pixel art, plus the shake offsets so
+    // impacts still read as feedback.
+    const cam = this.cameras.main;
     const p = this.player.worldPos;
-    cam.x = Math.round(p.x + this.effects.shakeX);
-    cam.y = Math.round(p.y + this.effects.shakeY);
+    cam.scrollX = Math.round(p.x - cam.width / 2 + this.effects.shakeX);
+    cam.scrollY = Math.round(p.y - cam.height / 2 + this.effects.shakeY);
 
     // Re-check each harsh biome's Warden threshold every frame; a deeper descent inside
     // a Frost/Ember band awakens its guarding boss exactly once (via setOnAwaken).

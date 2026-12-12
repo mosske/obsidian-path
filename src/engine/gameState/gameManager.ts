@@ -156,7 +156,28 @@ export class GameManager {
     // Fresh run: restore full vitality and mark alive before re-spawning.
     this.player.currentVitality = this.player.maxVitality;
     this.player.isAlive = true;
+    // Re-arm the death-transition guard: without this it stays false after
+    // the first death, so subsequent deaths would never be recorded (no run
+    // persistence, no floor advance).
+    this._wasAlive = true;
     await this.combat.spawnNearPlayer();
+  }
+
+  /**
+   * Wipe all run-scoped singleton state for a brand-new New Game (mobile
+   * hotfix): floor, lifetime deaths, the death-transition guard, the turn
+   * phase, and the HUD clock defaults. The Player and CombatSystem are
+   * recreated fresh by the scene on every boot, so nothing else needs
+   * touching. The scene's create() calls this whenever it boots WITHOUT a
+   * pending load — i.e. New Game can never inherit stale Day 2 / Floor 3
+   * state from a previous session.
+   */
+  public resetRunState(): void {
+    this.floor = 0;
+    this.lifetimeDeaths = 0;
+    this._wasAlive = true;
+    this.turn = "player";
+    this.clock = { day: 1, hour: 9, phase: "day" };
   }
 
   /** Persist the current run immediately (a checkpoint) without descending deeper. */

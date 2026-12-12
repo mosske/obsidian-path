@@ -46,6 +46,20 @@ body {
   user-select: none;
 }
 
+/* Pin the Phaser canvas to its container's exact box (mobile hotfix):
+   display-block (no inline-baseline gap), absolutely positioned at the
+   container's origin, filling it edge-to-edge — no inherited margin or
+   transform offsets, no 0×0 flash before the first scale refresh. Phaser's
+   RESIZE mode already keeps the drawing buffer in sync with the container,
+   so these rules only ever reinforce that contract. */
+.phaser-container canvas {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100% !important;
+  height: 100% !important;
+}
+
 /* Scrollable UI escape hatch: modal sheets (character sheet, character
    creation) live inside the locked viewport but must still scroll on touch.
    `pan-y` re-enables vertical panning for just these containers. */

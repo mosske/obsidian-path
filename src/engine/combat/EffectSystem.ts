@@ -200,13 +200,19 @@ export class EffectSystem {
     this.renderArcs();
   }
 
-  /** Render the white hit-flash overlay (full viewport, centered on camera). */
+  /** Render the white hit-flash overlay — covers the full viewport, exactly. */
   private renderFlash(): void {
     if (!this.flashG) return;
-    const cam = this.scene.cameras.main as unknown as { x: number; y: number; width: number; height: number };
+    const cam = this.scene.cameras.main;
     this.flashG.clear();
     this.flashG.fillStyle(0xffffff, this.flashAlpha);
-    this.flashG.fillRect(cam.x - cam.width / 2, cam.y - cam.height / 2, cam.width, cam.height);
+    // flashG is a world-space layer (scrollFactor 1) and the camera never
+    // zooms here — so filling the rectangle anchored at the camera's world-
+    // space view origin covers the screen exactly (scrollX/scrollY IS the
+    // view's top-left in world coordinates). The old version read cam.x/cam.y
+    // — the SCREEN-space viewport rectangle — which mis-anchored the flash
+    // the moment the camera was fixed to true world-scroll centering.
+    this.flashG.fillRect(cam.scrollX, cam.scrollY, cam.width, cam.height);
   }
 
   /** Render the fading dodge-ghosting trail. When a texture key is present each

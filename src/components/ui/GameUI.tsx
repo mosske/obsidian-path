@@ -235,7 +235,7 @@ export default function GamePage() {
       {/* Dedicated Phaser viewport: fills the viewport exactly in every
           orientation (RESIZE scale mode) and never scrolls or zooms over the
           game on touch — so taps always land on HUD buttons, not the page. */}
-      <div ref={containerRef} className="absolute inset-0 touch-none select-none" />
+      <div ref={containerRef} className="phaser-container absolute inset-0 touch-none select-none" />
 
       {/* World clock readout lives INSIDE the top HUD row below (in-flow, so it
           can never overlap the stat panels at any orientation). Tapping it
