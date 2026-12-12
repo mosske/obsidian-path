@@ -3,6 +3,8 @@
 import type { BuildReader } from "../gameState/buildSnapshot";
 import type { CombatSystem } from "../combat/combatSystem";
 import { captureBuild } from "../gameState/buildSnapshot";
+import type { CharacterPayload } from "../gameState/character";
+import type { InventoryPayload } from "../gameState/inventory";
 
 /** A fully-serialized player build snapshot, persisted alongside a run record. */
 export interface BuildSnapshot {
@@ -65,6 +67,71 @@ export interface SaveData {
 }
 
 const SAVE_VERSION = 3;
+
+// ---------------------------------------------------------------------------
+// Named save slots (overhaul M2) — the Title Screen / Save-Load-Game system.
+//
+// This is a SEPARATE, additive layer on top of the legacy slot records above:
+// a free-form list of NAMED saves, each embedding a full, restorable run state
+// plus a downscaled thumbnail. The legacy `obsidian-path.save.v2` key (the HUD
+// slot switcher + death record) is left untouched so nothing regresses.
+// ---------------------------------------------------------------------------
+
+/** Schema version for the named-save store; bump on shape changes. */
+const SAVES_VERSION = 1;
+
+/**
+ * The complete, restorable state of a saved run. Pure data — every field is
+ * JSON-serializable so a save slot round-trips cleanly and can be exported /
+ * imported wholesale in a future milestone.
+ */
+export interface SavePayload {
+  version: number;
+  /** Character progression (stats/XP/gold/appearance/role/spells/recipes). */
+  character: CharacterPayload;
+  /** Owned items + equipped paper-doll slots. */
+  inventory: InventoryPayload;
+  /** Roguelite depth reached in the run. */
+  floor: number;
+  /** Enemies destroyed across the run. */
+  kills: number;
+  /** Vitality at save time. */
+  vitality: number;
+  maxVitality: number;
+  /** World position the player stood at (terrain is deterministic, so this re-seats exactly). */
+  x: number;
+  y: number;
+  /** Exact world clock (day + hour) so the time of day is restored. */
+  clock: WorldClock;
+}
+
+/** One named save slot record. */
+export interface SaveSlotRecord {
+  /** Stable unique id (survives renames/overwrites). */
+  id: string;
+  /** Player-chosen save name. */
+  name: string;
+  /** ISO timestamp the save was first created. */
+  createdAt: string;
+  /** ISO timestamp of the latest write (drives newest-first sorting). */
+  updatedAt: string;
+  /** Downscaled canvas snapshot as a data URL (null when capture fails). */
+  thumbnail: string | null;
+  /** The restorable run state. */
+  data: SavePayload;
+}
+
+/** The persisted named-save store shape. */
+interface SaveStoreData {
+  version: number;
+  /** Ordered list of save records (newest-first is enforced on read). */
+  saves: SaveSlotRecord[];
+}
+
+/** Generate a reasonably-unique save id without requiring crypto.randomUUID. */
+function makeSaveId(): string {
+  return `save_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
 
 /** Validate/normalize a possibly-missing persisted clock into a WorldClock. */
 function normalizeClock(raw: unknown): WorldClock | undefined {
@@ -196,6 +263,99 @@ export class SaveManager {
     } catch {
       /* storage full or blocked — non-fatal */
     }
+  }
+
+  // -----------------------------------------------------------------------
+  // Named save slots (overhaul M2) — Title Screen / Save-Load-Game system.
+  // -----------------------------------------------------------------------
+
+  private static readonly SAVES_KEY = "obsidian-path.saves.v1";
+
+  /** Read the named-save store (never throws; returns an empty store). */
+  private static readStore(): SaveStoreData {
+    if (typeof window === "undefined") return { version: SAVES_VERSION, saves: [] };
+    try {
+      const raw = window.localStorage.getItem(SaveManager.SAVES_KEY);
+      if (!raw) return { version: SAVES_VERSION, saves: [] };
+      const parsed = JSON.parse(raw) as Partial<SaveStoreData>;
+      const saves = Array.isArray(parsed?.saves) ? (parsed.saves as SaveSlotRecord[]) : [];
+      return { version: SAVES_VERSION, saves };
+    } catch {
+      return { version: SAVES_VERSION, saves: [] };
+    }
+  }
+
+  /** Write the named-save store (never throws). */
+  private static writeStore(store: SaveStoreData): void {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(SaveManager.SAVES_KEY, JSON.stringify(store));
+    } catch {
+      /* storage full or blocked — non-fatal */
+    }
+  }
+
+  /**
+   * Every named save, sorted newest-first (latest `updatedAt` at the top) —
+   * the ordering the Save and Load screens both render in.
+   */
+  static listSaves(): SaveSlotRecord[] {
+    return SaveManager.readStore()
+      .saves.slice()
+      .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
+  }
+
+  /** A single named save by id, or null. */
+  static getSave(id: string): SaveSlotRecord | null {
+    return SaveManager.readStore().saves.find((s) => s.id === id) ?? null;
+  }
+
+  /**
+   * Create a NEW named save. Returns the stored record, or null when the
+   * character/inventory payloads are missing (defensive).
+   */
+  static createSave(name: string, data: SavePayload, thumbnail: string | null): SaveSlotRecord | null {
+    if (!data || !data.character) return null;
+    const store = SaveManager.readStore();
+    const now = new Date().toISOString();
+    const record: SaveSlotRecord = {
+      id: makeSaveId(),
+      name: name.trim() || "Untitled",
+      createdAt: now,
+      updatedAt: now,
+      thumbnail,
+      data,
+    };
+    store.saves.push(record);
+    SaveManager.writeStore(store);
+    return record;
+  }
+
+  /**
+   * Overwrite an existing named save in place (same id, refreshed timestamp +
+   * thumbnail + payload). Returns the updated record, or null if the id is
+   * unknown. This is the "select an existing save to overwrite it" path.
+   */
+  static overwriteSave(id: string, data: SavePayload, thumbnail: string | null): SaveSlotRecord | null {
+    if (!data || !data.character) return null;
+    const store = SaveManager.readStore();
+    const rec = store.saves.find((s) => s.id === id);
+    if (!rec) return null;
+    rec.data = data;
+    rec.thumbnail = thumbnail;
+    rec.updatedAt = new Date().toISOString();
+    SaveManager.writeStore(store);
+    return rec;
+  }
+
+  /** Delete a named save by id. Returns whether anything was removed. */
+  static deleteSave(id: string): boolean {
+    const store = SaveManager.readStore();
+    const before = store.saves.length;
+    store.saves = store.saves.filter((s) => s.id !== id);
+    if (store.saves.length === before) return false;
+    SaveManager.writeStore(store);
+    return true;
   }
 }
 

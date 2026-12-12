@@ -19,6 +19,8 @@
  * so kills/loot/buff expiry show up without any engine→React coupling.
  */
 import { useEffect, useState } from "react";
+import { SaveLoadScreen } from "@/components/ui/SaveLoadScreen";
+import { SettingsScreen } from "@/components/ui/SettingsScreen";
 import {
   CharacterStore,
   SKIN_TONES,
@@ -106,6 +108,8 @@ export function CharacterSheet({
   const store = CharacterStore.getInstance();
   const [view, setView] = useState(store.view);
   const [equipView, setEquipView] = useState(() => InventoryStore.getInstance().view);
+  // Run menu (overhaul M2): none | save | load | settings overlays.
+  const [menu, setMenu] = useState<"none" | "save" | "load" | "settings">("none");
 
   // Poll both stores: buffs expire on wall-clock time and loot lands without
   // any React-visible signal, so a short interval is the simplest sync.
@@ -140,7 +144,7 @@ export function CharacterSheet({
 
   return (
     <div
-      className={`flex flex-col overflow-hidden rounded-md border border-ash bg-pathstone/95 shadow-2xl backdrop-blur ${className ?? ""}`}
+      className={`relative flex flex-col overflow-hidden rounded-md border border-ash bg-pathstone/95 shadow-2xl backdrop-blur ${className ?? ""}`}
     >
       {/* --- Header: identity + XP --- */}
       <header className="flex items-start justify-between gap-2 border-b border-ash px-3 py-2">
@@ -395,7 +399,63 @@ export function CharacterSheet({
           </div>
         </section>
       </div>
+
+      {/* --- Run menu (overhaul M2): save / load / settings / exit --- */}
+      <footer className="grid grid-cols-2 gap-1.5 border-t border-ash px-3 py-2 sm:grid-cols-4">
+        <MenuButton label="Save Game" onClick={() => setMenu("save")} />
+        <MenuButton label="Load Game" onClick={() => setMenu("load")} />
+        <MenuButton label="Settings" onClick={() => setMenu("settings")} />
+        <MenuButton
+          label="Exit to Main Menu"
+          accent
+          onClick={() => window.dispatchEvent(new CustomEvent("obsidian-exit"))}
+        />
+      </footer>
+
+      {/* Overlays stack above the sheet itself (same decoupled-event pattern
+          as the rest: the engine hears `obsidian-exit` / save / load events). */}
+      {menu !== "none" && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-obsidian/80 p-2 backdrop-blur-sm sm:p-4">
+          {menu === "settings" ? (
+            <SettingsScreen
+              className="max-h-[90%] w-[min(92%,26rem)]"
+              onClose={() => setMenu("none")}
+            />
+          ) : (
+            <SaveLoadScreen
+              mode={menu}
+              inGame
+              className="max-h-[92%] w-[min(94%,28rem)]"
+              onClose={() => setMenu("none")}
+            />
+          )}
+        </div>
+      )}
     </div>
+  );
+}
+
+/** Compact run-menu button (footer of the paper-doll sheet). */
+function MenuButton({
+  label,
+  onClick,
+  accent = false,
+}: {
+  label: string;
+  onClick: () => void;
+  accent?: boolean;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={
+        accent
+          ? "rounded border border-ember/50 bg-ember/10 px-2 py-1.5 font-mono text-[10px] uppercase tracking-widest text-ember transition hover:bg-ember/25 active:scale-95"
+          : "rounded border border-ash bg-obsidian/60 px-2 py-1.5 font-mono text-[10px] uppercase tracking-widest text-slate-300 transition hover:border-frost/60 hover:bg-ash active:scale-95"
+      }
+    >
+      {label}
+    </button>
   );
 }
 

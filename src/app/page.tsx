@@ -2,6 +2,10 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useState } from "react";
+import { TitleScreen } from "@/components/ui/TitleScreen";
+import { SaveLoadScreen } from "@/components/ui/SaveLoadScreen";
+import { SettingsScreen } from "@/components/ui/SettingsScreen";
+import { setPendingLoad } from "@/engine/gameState/loadIntent";
 
 /**
  * Server-safe entry for `/`.
@@ -15,6 +19,13 @@ import { useCallback, useEffect, useState } from "react";
  * `next/dynamic` with `ssr: false` keeps the game UI out of the server
  * bundle entirely: `/` prerenders to a lightweight loading shell, and the
  * engine chunk is fetched and evaluated only in the browser, after mount.
+ *
+ * Screen flow (overhaul M2): the app launches into the Title Screen
+ * (New Game / Load Game / Settings). New Game hands off to the game screen,
+ * whose creation gate runs character creation; Load Game arms the pending-load
+ * intent and then mounts the game, which restores the save at the end of its
+ * create(). "Exit to Main Menu" (death screen or paper-doll menu) tears the
+ * Phaser game down and returns here.
  */
 const GameUI = dynamic(() => import("@/components/ui/GameUI"), {
   ssr: false,
@@ -27,39 +38,10 @@ const GameUI = dynamic(() => import("@/components/ui/GameUI"), {
   ),
 });
 
-/**
- * Placeholder main menu shown after "Exit to Main Menu". Milestone 2 replaces
- * this with the full Title Screen (New Game / Load Game / Settings); for M1
- * it is a clean landing point that tears the Phaser game down and can hand
- * the run straight back.
- */
-function MainMenuPlaceholder({ onPlay }: { onPlay: () => void }) {
-  return (
-    <div className="flex h-dvh w-full flex-col items-center justify-center gap-8 bg-obsidian px-6">
-      <div className="text-center">
-        <h1 className="font-mono text-3xl font-bold tracking-[0.2em] text-slate-100 sm:text-5xl">
-          THE OBSIDIAN PATH
-        </h1>
-        <p className="mt-3 font-mono text-xs uppercase tracking-widest text-frost sm:text-sm">
-          Main Menu
-        </p>
-      </div>
-      <button
-        onClick={onPlay}
-        className="rounded-md border border-ember/60 bg-ember/15 px-8 py-3 font-mono text-sm uppercase tracking-widest text-ember transition hover:bg-ember/25 active:scale-95"
-      >
-        Return to the Path
-      </button>
-      <p className="max-w-xs text-center font-mono text-[10px] leading-relaxed text-slate-500 sm:text-xs">
-        The full title screen — New Game, Load Game, and Settings — arrives with
-        Milestone 2. Your run is kept as-is.
-      </p>
-    </div>
-  );
-}
+type Screen = "title" | "title-load" | "title-settings" | "game";
 
 export default function Page() {
-  const [inGame, setInGame] = useState(true);
+  const [screen, setScreen] = useState<Screen>("title");
 
   // Exit to Main Menu: the engine scene dispatches `obsidian-exit` (the
   // death-screen button or the paper-doll menu). The engine module is
@@ -73,7 +55,7 @@ export default function Page() {
       void import("@/engine").then((mod) => {
         if (cancelled) return;
         mod.destroyGame();
-        setInGame(false);
+        setScreen("title");
       });
     };
     window.addEventListener("obsidian-exit", onExit);
@@ -83,6 +65,44 @@ export default function Page() {
     };
   }, []);
 
-  if (!inGame) return <MainMenuPlaceholder onPlay={() => setInGame(true)} />;
-  return <GameUI />;
+  /** Title-screen load: arm the pending-load intent, then mount the game. */
+  const launchWithSave = useCallback((saveId: string) => {
+    setPendingLoad(saveId);
+    setScreen("game");
+  }, []);
+
+  if (screen === "game") return <GameUI />;
+
+  if (screen === "title-load") {
+    return (
+      <div className="flex h-dvh w-full items-center justify-center bg-obsidian p-3 sm:p-6">
+        <SaveLoadScreen
+          mode="load"
+          inGame={false}
+          className="max-h-[92dvh] w-[min(94vw,30rem)]"
+          onClose={() => setScreen("title")}
+          onLaunch={launchWithSave}
+        />
+      </div>
+    );
+  }
+
+  if (screen === "title-settings") {
+    return (
+      <div className="flex h-dvh w-full items-center justify-center bg-obsidian p-3 sm:p-6">
+        <SettingsScreen
+          className="max-h-[92dvh] w-[min(94vw,26rem)]"
+          onClose={() => setScreen("title")}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <TitleScreen
+      onNewGame={() => setScreen("game")}
+      onLoadGame={() => setScreen("title-load")}
+      onSettings={() => setScreen("title-settings")}
+    />
+  );
 }

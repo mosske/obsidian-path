@@ -196,6 +196,23 @@ interface CharacterSave {
   learnedRecipes: string[];
 }
 
+/**
+ * Serializable character payload for the save system (overhaul M2). Same shape
+ * as the persisted CharacterSave, but exported/imported explicitly so a save
+ * slot can embed it and `applyPayload()` can restore it.
+ */
+export interface CharacterPayload {
+  appearance: Appearance;
+  base: BaseStats;
+  name: string | null;
+  role: RoleKey | null;
+  gold: number;
+  xp: number;
+  unspentPoints: number;
+  knownSpells: string[];
+  learnedRecipes: string[];
+}
+
 /** localStorage may be unavailable (private mode / SSR) — guard every access. */
 function safeLoad(): CharacterSave | null {
   try {
@@ -339,6 +356,33 @@ export class CharacterStore {
     this.persist();
     this.emit();
     return true;
+  }
+
+  /**
+   * Full wipe for "New Game" from the Title Screen: every field returns to
+   * pre-creation state (including appearance/sex, so the creation flow runs
+   * from scratch), and the persisted character is erased from localStorage.
+   * The singleton itself is kept — the scene's listeners stay attached.
+   */
+  resetForNewGame(): void {
+    this.appearance = null;
+    this.base = { ...BASE_STATS };
+    this.name = null;
+    this.role = null;
+    this.gold = STARTING_GOLD;
+    this.xp = 0;
+    this.unspentPoints = 0;
+    this.knownSpells = [];
+    this.learnedRecipes = [];
+    this.buffs = [];
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.removeItem(CHARACTER_KEY);
+      } catch {
+        /* storage blocked — in-memory reset still applies */
+      }
+    }
+    this.emit();
   }
 
   // -----------------------------------------------------------------------
@@ -572,6 +616,51 @@ export class CharacterStore {
       learnedRecipes: [...this.learnedRecipes],
       buffs: this.buffViews,
     };
+  }
+
+  // -----------------------------------------------------------------------
+  // Save/load serialization (overhaul M2)
+  // -----------------------------------------------------------------------
+
+  /**
+   * Export the character's full progression as a plain, serializable payload
+   * for the save system. Pure data — no functions, no store references — so it
+   * round-trips cleanly through JSON inside a save slot.
+   */
+  exportPayload(): CharacterPayload {
+    return {
+      appearance: { ...(this.appearance ?? { ...DEFAULT_APPEARANCE }) },
+      base: { ...this.base },
+      name: this.name,
+      role: this.role,
+      gold: this.gold,
+      xp: this.xp,
+      unspentPoints: this.unspentPoints,
+      knownSpells: [...this.knownSpells],
+      learnedRecipes: [...this.learnedRecipes],
+    };
+  }
+
+  /**
+   * Restore a character from a save payload: overwrites every field, persists
+   * to localStorage (so the restored character is also the "current" one), and
+   * notifies listeners (the scene re-bakes the sprite + re-applies stats).
+   * Buffs are deliberately NOT restored — they are transient and lapse anyway.
+   */
+  applyPayload(payload: CharacterPayload): void {
+    if (!payload || typeof payload !== "object" || !payload.appearance) return;
+    this.appearance = { ...DEFAULT_APPEARANCE, ...payload.appearance };
+    this.base = { ...BASE_STATS, ...(payload.base ?? {}) };
+    this.name = payload.name ?? null;
+    this.role = payload.role ?? null;
+    this.gold = Number.isFinite(payload.gold) ? payload.gold : STARTING_GOLD;
+    this.xp = Number.isFinite(payload.xp) ? payload.xp : 0;
+    this.unspentPoints = Number.isFinite(payload.unspentPoints) ? payload.unspentPoints : 0;
+    this.knownSpells = Array.isArray(payload.knownSpells) ? [...payload.knownSpells] : [];
+    this.learnedRecipes = Array.isArray(payload.learnedRecipes) ? [...payload.learnedRecipes] : [];
+    this.buffs = [];
+    this.persist();
+    this.emit();
   }
 
   private persist(): void {

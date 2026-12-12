@@ -120,6 +120,14 @@ export class InventoryStore {
     for (const slot of EQUIP_SLOTS) this.equipped[slot] = null;
   }
 
+  /**
+   * Full wipe for "New Game" from the Title Screen: owned items and paper-doll
+   * slots return to empty (the scene's bootstrap re-grants the starter gear).
+   */
+  resetForNewGame(): void {
+    this.clear();
+  }
+
   /** Whether a given equip slot is free. */
   hasFreeEquipSlot(slot: ItemKind): boolean {
     return this.equipped[slot] === null;
@@ -168,6 +176,36 @@ export class InventoryStore {
     this._playerRef = ref;
   }
 
+  // -----------------------------------------------------------------------
+  // Save/load serialization (overhaul M2)
+  // -----------------------------------------------------------------------
+
+  /**
+   * Export the full inventory as a plain, serializable payload for the save
+   * system: every owned item template plus the equipped slots. ItemDef is
+   * pure data, so this round-trips cleanly through JSON.
+   */
+  exportPayload(): InventoryPayload {
+    return {
+      items: this.items.map((i) => ({ ...i })),
+      equipped: { ...this.equipped },
+    };
+  }
+
+  /**
+   * Restore the inventory from a save payload: replaces the owned list and
+   * equipment slots wholesale. Unknown/missing fields degrade gracefully.
+   */
+  applyPayload(payload: InventoryPayload): void {
+    if (!payload || typeof payload !== "object") return;
+    this.setItems(Array.isArray(payload.items) ? payload.items : []);
+    const eq = payload.equipped ?? {};
+    for (const slot of EQUIP_SLOTS) {
+      const key = eq[slot];
+      this.equipped[slot] = typeof key === "string" && key && this.hasKey(key) ? key : null;
+    }
+  }
+
   /** Snapshot for React polling (deduped items + equipped slots + consumables). */
   get view(): InventoryView {
     return {
@@ -176,4 +214,13 @@ export class InventoryStore {
       consumables: this.consumables(),
     };
   }
+}
+
+/**
+ * Serializable inventory payload for the save system (overhaul M2): owned item
+ * templates + equipped slots. Pure data — round-trips through JSON.
+ */
+export interface InventoryPayload {
+  items: ItemDef[];
+  equipped: Partial<Record<ItemKind, string | null>>;
 }

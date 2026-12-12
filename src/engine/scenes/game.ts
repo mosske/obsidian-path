@@ -19,7 +19,9 @@ import {
 } from "../gameState/stats";
 import { AudioManager } from "../systems/AudioManager";
 import { BIOME_AMBIENT_TINTS, LightingSystem, type DayPhase } from "../systems/LightingSystem";
-import { SaveManager } from "../systems/saveManager";
+import { SaveManager, type SavePayload, type SaveSlotRecord } from "../systems/saveManager";
+import { consumePendingLoad } from "../gameState/loadIntent";
+import { getSettings } from "../gameState/settings";
 import {
   canRest,
   CANNOT_REST_MESSAGE,
@@ -147,6 +149,10 @@ export class GameScene extends Phaser.Scene {
     const savedClock = SaveManager.loadClock();
     if (savedClock) this.lighting.setTime(savedClock.hour, savedClock.day);
 
+    // Settings (overhaul M2): the Settings screen's SFX preference is applied
+    // at boot (the audio context itself resumes on the first user gesture).
+    this.audio.setEnabled(getSettings().sfx);
+
     // Point-light registry (Lighting Phase B). Inherits the pipeline's live
     // state from LightingSystem: on Canvas renderers it keeps bookkeeping only.
     this.pointLights = new LightSourceRegistry(this, this.lighting.active);
@@ -202,6 +208,29 @@ export class GameScene extends Phaser.Scene {
     const onRest = (e: Event) => this.handleRestEvent(e);
     window.addEventListener("obsidian-rest", onRest);
     this.events.on("destroy", () => window.removeEventListener("obsidian-rest", onRest));
+
+    // Save/Load system (overhaul M2): the React title / save screens dispatch
+    // `obsidian-save-request` (name + optional overwrite id) and
+    // `obsidian-load-request` (save id). The scene owns capture (canvas
+    // thumbnail + full payload) and restore (every store + entity), and reports
+    // the outcome back via `obsidian-save-done` / `obsidian-load-done`. Same
+    // decoupled-event pattern as the rest listener — the engine never imports React.
+    const onSaveReq = (e: Event) => this.handleSaveRequest(e);
+    const onLoadReq = (e: Event) => this.handleLoadRequest(e);
+    window.addEventListener("obsidian-save-request", onSaveReq);
+    window.addEventListener("obsidian-load-request", onLoadReq);
+    this.events.on("destroy", () => {
+      window.removeEventListener("obsidian-save-request", onSaveReq);
+      window.removeEventListener("obsidian-load-request", onLoadReq);
+    });
+
+    // Settings (overhaul M2): live-apply preference changes made from the
+    // in-game Settings screen (e.g. toggling SFX mid-run).
+    const onSettingsChanged = (): void => this.audio.setEnabled(getSettings().sfx);
+    window.addEventListener("obsidian-settings-changed", onSettingsChanged);
+    this.events.on("destroy", () =>
+      window.removeEventListener("obsidian-settings-changed", onSettingsChanged),
+    );
 
     this.player = new Player(this, { x: 0, y: 0, effects: this.effects });
     await this.player.init({ x: size.w / 2, y: size.h / 2 });
@@ -447,6 +476,15 @@ export class GameScene extends Phaser.Scene {
       window.dispatchEvent(new CustomEvent("obsidian-exit"));
     });
     this.deathButtons = { respawn: respawnBtn, menu: menuBtn };
+
+    // Title-screen boot-time load (overhaul M2): if the Load Game flow picked
+    // a save before the scene existed, restore it through the same path the
+    // in-game load event uses.
+    const pendingLoad = consumePendingLoad();
+    if (pendingLoad) {
+      const rec = SaveManager.getSave(pendingLoad);
+      if (rec) void this.applySave(rec);
+    }
 
     // Tear down the feedback system when this scene is destroyed.
     this.events.on("destroy", () => this.effects.destroy());
@@ -973,6 +1011,113 @@ export class GameScene extends Phaser.Scene {
         },
       }),
     );
+  }
+
+  // ---------------------------------------------------------------------
+  // Save/Load (overhaul M2) — the scene owns capture + restore. The React
+  // title / save screens dispatch `obsidian-save-request` (name + optional
+  // overwriteId) and `obsidian-load-request` (save id); the scene serializes
+  // or rebuilds the world and reports back via `obsidian-save-done` /
+  // `obsidian-load-done`. Same decoupled-event pattern as Rest.
+  // ---------------------------------------------------------------------
+
+  /**
+   * Downscale the live canvas into a small JPEG data-URL thumbnail. Works on
+   * both renderers (it just samples the visible canvas) and returns null
+   * rather than throwing if capture is unsupported.
+   */
+  private captureThumbnail(): string | null {
+    try {
+      const src = this.game.canvas as HTMLCanvasElement;
+      if (!src || src.width === 0 || src.height === 0) return null;
+      const c = document.createElement("canvas");
+      const w = 192;
+      const h = Math.max(1, Math.round((src.height / src.width) * w));
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(src, 0, 0, w, h);
+      return c.toDataURL("image/jpeg", 0.72);
+    } catch {
+      return null; // tainted canvas or capture unsupported — non-fatal
+    }
+  }
+
+  /** `obsidian-save-request` handler: capture the run into a named slot. */
+  private handleSaveRequest(e: Event): void {
+    if (!this.player || !this.combat || !this.lighting || !this.gameManager) return;
+    const detail = ((e as CustomEvent).detail ?? {}) as { name?: string; overwriteId?: string | null };
+    const payload: SavePayload = {
+      version: 1,
+      character: CharacterStore.getInstance().exportPayload(),
+      inventory: InventoryStore.getInstance().exportPayload(),
+      floor: this.gameManager.floor,
+      kills: this.combat.getKills(),
+      vitality: this.player.currentVitality,
+      maxVitality: this.player.maxVitality,
+      x: this.player.x,
+      y: this.player.y,
+      clock: { day: this.lighting.dayCount, hour: this.lighting.hour },
+    };
+    const thumbnail = this.captureThumbnail();
+    const rec = detail.overwriteId
+      ? SaveManager.overwriteSave(detail.overwriteId, payload, thumbnail)
+      : SaveManager.createSave(detail.name ?? "Untitled", payload, thumbnail);
+    window.dispatchEvent(
+      new CustomEvent("obsidian-save-done", {
+        detail: { ok: !!rec, id: rec?.id ?? null, name: rec?.name ?? null },
+      }),
+    );
+  }
+
+  /** `obsidian-load-request` handler: restore a named slot into the live run. */
+  private async handleLoadRequest(e: Event): Promise<void> {
+    const detail = ((e as CustomEvent).detail ?? {}) as { id?: string };
+    const rec = detail.id ? SaveManager.getSave(detail.id) : null;
+    if (!rec) {
+      window.dispatchEvent(
+        new CustomEvent("obsidian-load-done", { detail: { ok: false, id: detail.id ?? null } }),
+      );
+      return;
+    }
+    await this.applySave(rec);
+    window.dispatchEvent(
+      new CustomEvent("obsidian-load-done", { detail: { ok: true, id: rec.id } }),
+    );
+  }
+
+  /**
+   * The single restore path shared by the in-game load event and the
+   * Title-Screen boot-time load (via the pending-load intent): every store,
+   * the run state, the player, the exact world clock, and a fresh enemy pack
+   * at the restored position. Terrain is deterministic from the world seed,
+   * so the saved position re-seats on the same tile it was saved on.
+   */
+  private async applySave(rec: SaveSlotRecord): Promise<void> {
+    if (!this.player || !this.combat || !this.lighting || !this.gameManager || !this.director) return;
+    const d = rec.data;
+    // Stores first — the character payload re-bakes the sprite and re-applies
+    // stats through the scene's onChange hook; the inventory replaces the
+    // owned list + paper-doll slots wholesale.
+    CharacterStore.getInstance().applyPayload(d.character);
+    InventoryStore.getInstance().applyPayload(d.inventory);
+    // Run state.
+    this.gameManager.floor = Math.max(0, Math.floor(d.floor ?? 0));
+    this.combat.floor = this.gameManager.floor;
+    this.combat.setKills(d.kills ?? 0);
+    // Player: position, vitality, alive.
+    this.player.moveTo(d.x ?? 0, d.y ?? 0);
+    const maxV = Math.max(1, Math.round(d.maxVitality ?? this.player.maxVitality));
+    this.player.maxVitality = maxV;
+    this.player.currentVitality = Math.max(1, Math.min(maxV, Math.round(d.vitality ?? maxV)));
+    this.player.isAlive = true;
+    // Exact world clock — day + hour survive the round-trip.
+    if (d.clock) this.lighting.setTime(d.clock.hour, d.clock.day);
+    // Fresh pack at the restored position, and a clean player turn.
+    this.combat.clear();
+    this.director.reset();
+    await this.combat.spawnNearPlayer();
   }
 
   /** Floating rest flourish: "Slept 8h (+1.5)" gold-white, or "Waited 2h". */

@@ -8,7 +8,7 @@ design, or progress changes so future sessions pick up exactly where we left off
 - **Genre:** Top-down retro procedural roguelite (dark, atmospheric descent/exploration)
 - **Platform:** Web — Progressive Web App (PWA), runs in any modern browser
 - **Engine/Framework:** Phaser 3.80 for the game runtime; Next.js 15 (App Router) as the app shell + Tailwind CSS for HUD/overlays
-- **Status:** Pre-production — **turn-based RPG overhaul** (§2g): M1 (viewport lock + pixel art + turn-based core) **shipped**; M2 (title screen + multi-slot save/load) next.
+- **Status:** Pre-production — **turn-based RPG overhaul** (§2g): M1 (viewport lock + pixel art + turn-based core) **shipped**; M2 (title screen + multi-slot save/load) **shipped**; M3 (tutorial → portal → random town + starter quest) next.
 
 ## 2. Design Pillars (LOCKED IN with player — 2025 revision)
 1. **Split aesthetic:** obsidian/black-glass is the FRAME — intro screens, menus, HUD chrome, and the Veil-corrupted zones. The WORLD itself is naturalistic and standard per biome (greens for plains/forest/jungle, sands for beach/desert, whites/light-greys/light-blue for snow, greys/browns + green grass for mountains, blues/greens for water, browns/greys + green plants for mud/marsh, tile/stone/wood pavements + brighter carpets/rugs for towns & indoors).
@@ -114,7 +114,7 @@ Male/Female choice at start (FIXED thereafter) + swappable visuals (hair, face, 
   Menu (lands in M2's title screen; interim = full reload).
 - HUD gains a turn indicator (Your Turn / Enemy Turn) so the loop state is always legible.
 
-### Milestone 2 — Title screen + local multi-slot Save/Load
+### Milestone 2 — Title screen + local multi-slot Save/Load — ✅ IMPLEMENTED
 - **Title Screen** launches `/`: splash/branding + **New Game** (→ Character Creation,
   structured so an intro sequence can plug in later), **Load Game**, **Settings**.
 - **In-game menu** (from the Paper Doll): **Save Game**, **Load Game**, **Settings**,
@@ -127,6 +127,40 @@ Male/Female choice at start (FIXED thereafter) + swappable visuals (hair, face, 
   - Snapshot captures: character (stats/XP/gold/appearance/role), inventory + equipment,
     world position + biome, floor/quest state, world clock (day/hour). Load restores all.
 - Settings (basic v1): audio on/off, control hints, credits.
+
+**M2 implementation notes (shipped):**
+- **Screen flow** (`app/page.tsx`): the app now launches into the **Title Screen**
+  (`components/ui/TitleScreen.tsx` — branding + New Game / Load Game / Settings).
+  New Game → game screen (its creation gate runs creation; if a character is already
+  sealed, a confirm dialog wipes it first via new `CharacterStore.resetForNewGame()` /
+  `InventoryStore.resetForNewGame()` — full pre-creation state incl. appearance/sex).
+  Load Game → title-mode save list → pick → `setPendingLoad(id)` (`gameState/loadIntent.ts`,
+  SSR-safe one-shot intent) → game screen; the scene consumes the intent at the end of
+  `create()` and restores through the same path as in-game loads. Settings →
+  `SettingsScreen.tsx` (SFX toggle, persisted via `gameState/settings.ts`,
+  live-applied to a running scene through `obsidian-settings-changed`).
+- **In-game menu**: the Paper Doll sheet gained a footer — **Save Game / Load Game /
+  Settings / Exit to Main Menu** (exit dispatches `obsidian-exit`; the page tears the
+  Phaser game down and returns to the title).
+- **Save layer** (`SaveManager` named-save API, separate additive store
+  `obsidian-path.saves.v1` — legacy slot records untouched): `createSave` /
+  `overwriteSave` (refreshes thumbnail + timestamp) / `getSave` / `listSaves`
+  (newest-first by `updatedAt`) / `deleteSave`. Payloads are pure JSON
+  (`SavePayload`: character + inventory export payloads, floor, kills, vitality,
+  position, world clock) — structured for future export/import.
+- **Capture/restore** live in the scene (`scenes/game.ts`): `handleSaveRequest`
+  serializes every store + run state + a downscaled canvas JPEG thumbnail
+  (`captureThumbnail`, works on both renderers) and reports via
+  `obsidian-save-done`; `handleLoadRequest`/`applySave` restore stores, run state,
+  player position/vitality, the exact day+hour clock (`LightingSystem.setTime`), and
+  spawn a fresh pack — `director.reset()` guarantees a clean player turn.
+- **UI** (`components/ui/SaveLoadScreen.tsx`): one component, two modes — save mode
+  (New Save name input on top; clicking an existing save overwrites it) and load
+  mode (click to load); every entry shows thumbnail, name, localized date/time, and
+  a Delete button; lists always sort newest-first.
+- Runtime-verified: named-save create/list-order/round-trip/overwrite/delete against a
+  stubbed localStorage. Engine + full-repo typechecks clean; `next build` green
+  (`/` prerenders the title shell — still zero engine code on the server).
 
 ### Milestone 3 — Tutorial → Portal → random starting town + starter quest
 - **Tutorial** area: short scripted ground (practice targets, hint banners for
@@ -172,44 +206,89 @@ the-obsidian-path/
 ├── postcss.config.js     # tailwindcss + autoprefixer
 ├── tailwind.config.ts    # dark theme palette (obsidian/pathstone/ash/ember/frost)
 ├── public/
-│   └── manifest.webmanifest  # PWA manifest
+│   ├── manifest.webmanifest  # PWA manifest
+│   └── sw.js             # service worker (network-first nav, precache shell + icons)
 └── src/
     ├── app/              # Next.js App Router
-    │   ├── layout.tsx    # root layout, imports globals.css
-    │   ├── page.tsx      # full-screen Phaser canvas container + HUD overlay ("use client")
-    │   └── globals.css   # @tailwind directives + base reset (full-viewport)
+    │   ├── layout.tsx    # root layout + manifest link
+    │   ├── page.tsx      # "use client" screen state machine: title → game (dynamic ssr:false)
+    │   └── globals.css   # @tailwind + viewport lock (100dvh, touch-action:none, no overscroll)
     ├── engine/           # Phaser scenes & core game modules
     │   ├── index.ts      # initGame(container) bootstrap — mounts Phaser into React DOM node
-    │   ├── entities/     # player + enemy entity controllers (asset-free sprites, chase AI)
-    │   │   ├── player.ts  # 8-dir movement, camera-independent controller, vitality stats
-    │   │   ├── enemy.ts   # chase/strike AI, pack separation, per-type cooldowns
-    │   │   └── TouchInput.ts # VISIBLE on-screen joystick + attack/dodge/bag buttons (screen-space, multi-touch, touch-only)
-    │   ├── combat/       # encounter system (biome→enemy mapping, depth-scaled packs)
-    │   │   └── combatSystem.ts
-    │   ├── scenes/       # gameplay scenes
-    │   │   └── game.ts   # GameScene: camera follow + biome tiles + death overlay/restart loop
-    │   └── gameState/    # run state, persistence wiring, inventory store
-    │       ├── gameManager.ts  # owns floor/vitality/alive; death→descend→respawn; multi-slot saves
-    │       └── inventory.ts    # singleton InventoryStore: owned templates + equip slots + consumables (live view)
-    │   └── systems/      # noise → biome terrain rendering + save manager + lighting
-    │       ├── LightingSystem.ts # SkyClock + ambient day/night controller (Light2D, Phase A)
-    │       ├── LightSourceRegistry.ts # key-addressed point lights: flicker + attach/detach lifecycle (Phase B)
-    │       ├── OcclusionSystem.ts # DDA raycast visibility polygons + occlusion fraction (Phase C)
-    │       ├── ShadowMaskSystem.ts # screen-space night veil + light cut-outs (Phase D)
-    │       ├── restSystem.ts   # pure Sleep/Wait rules: combat gate, night-sleep healing, ambush rolls
-    │       ├── noise.ts        # simplex-noise wrapper (sampleHeight fn)
-    │       ├── biomes.ts       # BiomeDef table + getBiome()/heightToBiome()
-    │       ├── terrain.ts      # TerrainSystem: plain scene-bound class, one persistent Graphics repainted per frame
-    │       └── saveManager.ts  # localStorage SaveManager v3 (typed load/save/clear + clock persistence)
-    └── components/ui/    # reusable Tailwind HUD overlays
-        ├── HudPanel.tsx   # dark panel wrapper (optional className for responsive columns)
-        ├── RestModal.tsx  # Sleep/Wait modal: time presets + free picker, combat-gated
-        └── items/         # inventory UI + item model
-            ├── item.ts    # ItemDef template, RARITY_COLORS, rarity→color map
-            └── InventoryPanel.tsx  # live equip-slots + consumables panel (polls singleton store)
+    │   ├── assets/       # 32×32 pixel-art sprite pipeline
+    │   │   ├── pixelArt.ts    # shared outlined-sprite helper (draw-on-grid + outline pass)
+    │   │   ├── heroSprites.ts # appearance-driven hero bakes (poses, flip-facing)
+    │   │   ├── enemySprites.ts # 8 distinct enemy flavors
+    │   │   └── SpriteManager.ts # texture/frame registry + bake helpers
+    │   ├── entities/     # turn-based entity controllers
+    │   │   ├── player.ts  # step/attack/dodge action API, pixel-art hero, vitality
+    │   │   ├── enemy.ts   # turn-based Enemy: isAlive/takeDamage, pixel-art sprite, eye-light data
+    │   │   ├── boss.ts    # boss stub (text-only visuals)
+    │   │   └── TouchInput.ts # VISIBLE edge-trigger joystick + attack/dodge/bag buttons (touch-only)
+    │   ├── combat/       # turn-based combat
+    │   │   ├── combatSystem.ts # biome→enemy pools, spawn/despawn hooks, XP, actEnemy
+    │   │   ├── turnDirector.ts # turn core: player action → resolve → enemy actions → player
+    │   │   └── EffectSystem.ts # hit-stop, shake, flash, particles, dodge ghosts
+    │   ├── scenes/
+    │   │   └── game.ts   # GameScene: camera snap-follow, turn plumbing, save/load/exit listeners
+    │   ├── items/
+    │   │   └── item.ts   # ItemDef templates + ItemLight + ConsumableEffect (heal/buff)
+    │   ├── gameState/    # run state, persistence, stores
+    │   │   ├── gameManager.ts  # floor/vitality/kills + snapshot (incl. turn phase)
+    │   │   ├── character.ts    # CharacterStore: stats/XP/appearance + serialize/restore + resetForNewGame
+    │   │   ├── inventory.ts    # InventoryStore: equip slots + consumables + serialize/restore
+    │   │   ├── stats.ts        # 5 base stats, derived abilities, roles, XP/level, charisma helpers
+    │   │   ├── loadIntent.ts   # SSR-safe one-shot pending-load id (title → scene handoff)
+    │   │   ├── settings.ts     # settings store (SFX toggle), persisted
+    │   │   ├── buildSnapshot.ts # HUD snapshot builder
+    │   │   └── wardens.ts      # depth-band warden defs
+    │   └── systems/      # terrain, lighting, time, persistence
+    │       ├── noise.ts        # seeded simplex-noise (deterministic: height/moisture/temp/corruption)
+    │       ├── biomes.ts       # 11 naturalistic biomes + corruption solver
+    │       ├── terrain.ts      # TerrainSystem: pixel tiles + deterministic props, TILE export
+    │       ├── saveManager.ts  # legacy slot records + named-save API (obsidian-path.saves.v1)
+    │       ├── LightingSystem.ts # SkyClock (40-min day) + ambient day/night controller
+    │       ├── LightSourceRegistry.ts # key-addressed point lights: flicker + attach/detach
+    │       ├── OcclusionSystem.ts # DDA raycast visibility polygons (SolidityProvider seam)
+    │       ├── ShadowMaskSystem.ts # screen-space night veil + light cut-outs
+    │       ├── restSystem.ts   # pure Sleep/Wait rules: combat gate, night-sleep healing
+    │       ├── statusEffects.ts # biome harshness ticks + buffs
+    │       └── AudioManager.ts # SFX synth (settings-gated)
+    └── components/ui/    # Tailwind screens + HUD overlays
+        ├── TitleScreen.tsx     # NEW (M2): title branding + New Game / Load Game / Settings
+        ├── SettingsScreen.tsx  # NEW (M2): SFX toggle + credits
+        ├── SaveLoadScreen.tsx  # NEW (M2): save/load list (thumbnails, newest-first, delete)
+        ├── GameUI.tsx          # HUD: stats + clock chip + turn chip + death fork
+        ├── CharacterCreation.tsx # name/sex/appearance/role flow
+        ├── CharacterSheet.tsx  # paper-doll panel + M2 footer (Save/Load/Settings/Exit)
+        ├── Doll.tsx            # paper-doll renderer
+        ├── InventoryPanel.tsx  # live equip-slots + consumables panel
+        ├── RestModal.tsx       # Sleep/Wait modal: presets + free picker, combat-gated
+        └── HudPanel.tsx        # dark panel wrapper
 ```
 
 ## 6. Progress Log
+- [x] **OVERHAUL M2 — Title screen + local multi-slot Save/Load (§2g)** — shipped:
+  app now launches into a **Title Screen** (`TitleScreen.tsx`: branding + New Game /
+  Load Game / Settings) instead of dropping straight into the world; New Game routes
+  through Character Creation with a `resetForNewGame()` wipe if a character is already
+  sealed; **named-save layer** in `SaveManager` (separate additive store
+  `obsidian-path.saves.v1`, legacy slots untouched): create/overwrite/get/list
+  (newest-first)/delete with pure-JSON `SavePayload` (character + inventory export
+  payloads, floor, kills, vitality, position, world clock) — structured for future
+  export/import; **scene capture/restore** (`handleSaveRequest` serializes every store
+  + run state + a downscaled canvas JPEG thumbnail; `handleLoadRequest`/`applySave`
+  restore stores, position/vitality, exact day+hour clock via `LightingSystem.setTime`,
+  fresh pack, `director.reset()` for a clean turn); title→scene load handoff via
+  SSR-safe one-shot `loadIntent.ts` consumed at the end of `create()`; **Paper-Doll
+  footer menu** (Save Game / Load Game / Settings / Exit to Main Menu — exit tears the
+  Phaser game down and returns to the title); `SaveLoadScreen.tsx` (one component,
+  save + load modes: New Save name input, overwrite-on-click, thumbnail + name +
+  localized date + Delete per entry, always newest-first); `SettingsScreen.tsx`
+  (SFX toggle persisted via `settings.ts`, live-applied through
+  `obsidian-settings-changed`). Runtime-verified: save round-trip/order/overwrite/
+  delete against a stubbed localStorage. Engine + full-repo typecheck 0 errors;
+  `next build` green (`/` prerenders the title shell — zero engine code on the server).
 - [x] **OVERHAUL M1 — Turn-based RPG core, pixel art, viewport lock (§2g)** — shipped:
   viewport lock (`100dvh` + `touch-action:none` globals); seeded deterministic noise →
   11 naturalistic biomes (height+moisture+temperature+corruption solver; Veil biomes as

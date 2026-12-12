@@ -271,6 +271,11 @@ export class CombatSystem {
     return this._kills;
   }
 
+  /** Restore the kill counter from a save payload (overhaul M2). */
+  public setKills(n: number): void {
+    this._kills = Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+
   /** Spawn a fresh enemy of `enemyKey` around the player, then track it. */
   private async spawnOne(pool: string[]): Promise<void> {
     // Deeper floors bias toward the tougher half of the encounter table.
