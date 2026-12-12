@@ -184,6 +184,16 @@ export function meleeDamageBonus(meleePower: number): number {
 }
 
 /**
+ * Bonus ranged damage granted by Range Power (Milestone 4, §2h): mirrors
+ * `meleeDamageBonus` so a STR/DEX build shoots as hard as it swings (+1 damage
+ * per 6 points, neutral baseline 10 => +1). Consumed by the scene's projectile
+ * attacks alongside the equipped weapon's flat `stats.attack`.
+ */
+export function rangedDamageBonus(rangedPower: number): number {
+  return Math.max(0, Math.floor(rangedPower / 6));
+}
+
+/**
  * Movement speed multiplier from Dexterity: ±2% per point away from the
  * neutral baseline of 5 (so DEX 10 = +10% speed, DEX 1 = -8%).
  */

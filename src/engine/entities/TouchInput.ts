@@ -1,132 +1,141 @@
 import * as Phaser from "phaser";
+import { isWorldInputEnabled } from "../gameState/uiInput";
 
 /** Callbacks the touch layer drives on the game. */
 export interface TouchCallbacks {
   /**
-   * Joystick: fires ONCE per flick with the dominant-axis direction
-   * (±1, 0 / 0, ±1) once the thumb deflects past the trigger threshold —
-   * the turn-based contract: one flick = one step, never a held stream.
-   * `null` is emitted when the joystick finger lifts.
+   * A directional step was requested — from a D-pad tap/hold or a swipe
+   * gesture. Fires with a cardinal vector (±1, 0 / 0, ±1); the scene funnels it
+   * through the same turn-locked `submitStep` the keyboard uses (one step per
+   * call, silently dropped when it isn't the player's turn).
    */
-  move?: (v: Phaser.Math.Vector2 | null) => void;
+  step?: (dx: number, dy: number) => void;
   /** Primary action button pressed (tap). */
   attack?: () => void;
   /** Dodge / roll button pressed. */
   dodge?: () => void;
-  /** Inventory / save button pressed. */
+  /** Inventory / bag button pressed. */
   inventory?: () => void;
+  /**
+   * A world tap was released: a short, near-stationary touch that landed on open
+   * ground (not on a control button). The scene routes it — tap an enemy to
+   * engage, tap the floor to walk there, tap an NPC for dialog. NPC tap zones
+   * ALSO fire their own `obsidian-interact`; the scene de-dupes with a hit test.
+   */
+  worldTap?: (pointer: Phaser.Input.Pointer) => void;
 }
 
-export interface TouchControlOptions {
-  joystick: { x: number; y: number; radius: number };
-  buttons: {
-    attack?: { x: number; y: number };
-    dodge?: { x: number; y: number };
-    inventory?: { x: number; y: number };
-  };
-}
+/**
+ * On-screen touch controls (Milestone 4, §2h) — a 4-way D-pad (bottom-left),
+ * swipe-to-step and tap-to-target gestures across the world, and three action
+ * buttons (bottom-right), all drawn as real Phaser graphics so they're visible
+ * on every phone.
+ *
+ * Input model (turn-based, one action per beat):
+ *  - **D-pad**: tap an arm for one step; hold to keep stepping (the director
+ *    drops repeats that land off-turn, so holding never queues a burst).
+ *  - **Swipe**: drag on open ground past the swipe threshold and the dominant
+ *    axis fires ONE step (edge-triggered, latched until release).
+ *  - **Tap**: a short, near-stationary touch on open ground is a world tap —
+ *    routed to the scene for tap-to-move / tap-enemy / tap-NPC.
+ *  - **Buttons**: attack / dodge / inventory fire on press.
+ *
+ * Design notes carried over from the joystick version:
+ *  - **Screen space**: everything is pinned with `scrollFactor(0)` at a depth
+ *    above the lighting shadow-mask, so controls never drift with the camera.
+ *  - **Touch-only**: mouse/pen pointers are ignored (`pointer.wasTouch`), so
+ *    desktop keeps keyboard + click-to-attack and no phantom D-pad appears.
+ *  - **Modal lock**: while a React modal is open (`isWorldInputEnabled()` false)
+ *    every handler bails, so taps can never leak through to the world.
+ *  - **Decoupled**: intent leaves through the callbacks object — no React, no
+ *    direct scene access.
+ */
 
+type DpadDir = "up" | "down" | "left" | "right";
 type ButtonName = "attack" | "dodge" | "inventory";
 
 const noop = (): void => {};
-const noopVec = (_v: Phaser.Math.Vector2 | null): void => {};
 
-/**
- * On-screen touch controls: a virtual joystick (bottom-left) plus three action
- * buttons (bottom-right), drawn as real Phaser graphics so they are visible on
- * every phone — the previous version listened for pointers but rendered
- * nothing, which read as "no mobile controls" to the player.
- *
- * Design notes:
- * - **Screen space**: everything is pinned with `scrollFactor(0)` at a depth
- *   above the lighting shadow-mask, so the controls never drift with the
- *   camera and stay readable through the night veil.
- * - **Touch-only**: handlers ignore mouse/pen pointers (`pointer.wasTouch`),
- *   so desktop clicks keep their meaning (e.g. the death-screen restart) and
- *   no phantom D-pad appears on a desktop browser. The controls reveal
- *   themselves on coarse-pointer devices immediately, and on touch-capable
- *   laptops after the first touch.
- * - **Multi-touch safe**: the joystick tracks one pointer id while a second
- *   finger can tap attack/dodge without disturbing movement.
- * - **Decoupled**: like the rest of the engine, intent leaves through the
- *   callbacks object — no React, no direct scene access.
- */
+/** Drag distance (px) that counts as a swipe step. */
+const SWIPE_THRESHOLD = 26;
+/** Hold-to-repeat: first repeat after this delay, then this cadence (ms). */
+const HOLD_DELAY_MS = 400;
+const HOLD_REPEAT_MS = 260;
+
+interface Btn {
+  x: number;
+  y: number;
+  r: number;
+}
+
 export class TouchInput {
-  private readonly opts: TouchControlOptions;
   private cb: Required<TouchCallbacks>;
 
   private scene: Phaser.Scene | null = null;
   private gfx: Phaser.GameObjects.Graphics | null = null;
 
-  /** Screen-space layout, recomputed on resize(). */
-  private joyX = 0;
-  private joyY = 0;
-  private joyR = 0;
-  private readonly attackBtn = { x: 0, y: 0, r: 0 };
-  private readonly dodgeBtn = { x: 0, y: 0, r: 0 };
-  private readonly invBtn = { x: 0, y: 0, r: 0 };
   private lastW = -1;
   private lastH = -1;
 
-  /** Joystick drag state: which pointer owns it, and the knob's offset. */
-  private joyPointerId: number | null = null;
-  private knobX = 0;
-  private knobY = 0;
-  /**
-   * Edge-trigger latch for the turn-based step: true from the moment a flick
-   * fires until the thumb returns near centre, so one deflection = exactly
-   * one step (re-arming without lifting the finger allows quick double-flicks).
-   */
-  private flickFired = false;
+  /** D-pad geometry (recomputed on resize). */
+  private readonly dpad: Record<DpadDir, Btn> = {
+    up: { x: 0, y: 0, r: 0 },
+    down: { x: 0, y: 0, r: 0 },
+    left: { x: 0, y: 0, r: 0 },
+    right: { x: 0, y: 0, r: 0 },
+  };
+  /** Action-button geometry. */
+  private readonly attackBtn: Btn = { x: 0, y: 0, r: 0 };
+  private readonly dodgeBtn: Btn = { x: 0, y: 0, r: 0 };
+  private readonly invBtn: Btn = { x: 0, y: 0, r: 0 };
 
-  /** Button press feedback, keyed by the pointer id that pressed it. */
+  /** D-pad hold-to-repeat state (the pointer id holding an arm). */
+  private dpadHold: { dir: DpadDir; pointerId: number; nextRepeatAt: number } | null = null;
+
+  /** World-gesture tracking (swipe / tap), one pointer at a time. */
+  private gesture: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startTime: number;
+    swipeFired: boolean;
+  } | null = null;
+
+  /** Buttons currently held, for press feedback + to not gesture over them. */
   private readonly pressedBy = new Map<number, ButtonName>();
 
   /** Visibility gate: coarse pointer => show now; touch laptops => first touch. */
   private everTouched = false;
   private visible = false;
 
-  constructor(opts: TouchControlOptions, callbacks: TouchCallbacks) {
-    this.opts = opts;
+  constructor(callbacks: TouchCallbacks) {
     this.cb = {
-      move: callbacks.move ?? noopVec,
+      step: callbacks.step ?? noop,
       attack: callbacks.attack ?? noop,
       dodge: callbacks.dodge ?? noop,
       inventory: callbacks.inventory ?? noop,
+      worldTap: callbacks.worldTap ?? noop,
     };
   }
 
-  /** Public read-only view of the control layout (joystick + button anchors). */
-  get options(): TouchControlOptions {
-    return this.opts;
-  }
-
-  /** Replace the action callbacks (missing keys keep their previous handler). */
+  /** Replace callbacks (missing keys keep their previous handler). */
   wire(callbacks: TouchCallbacks): void {
-    if (callbacks.move) this.cb.move = callbacks.move;
+    if (callbacks.step) this.cb.step = callbacks.step;
     if (callbacks.attack) this.cb.attack = callbacks.attack;
     if (callbacks.dodge) this.cb.dodge = callbacks.dodge;
     if (callbacks.inventory) this.cb.inventory = callbacks.inventory;
+    if (callbacks.worldTap) this.cb.worldTap = callbacks.worldTap;
   }
 
-  /**
-   * Attach the visible controls + pointer listeners to the given scene and
-   * compute the initial layout from the live viewport.
-   */
+  /** Attach the visible controls + pointer listeners to the given scene. */
   bind(scene: Phaser.Scene): void {
     this.scene = scene;
 
-    // Persistent graphics layer: screen-space (never scrolls with the camera),
-    // depth 18 — above the night shadow-mask (15) so the controls stay crisp,
-    // below the death banner (20).
-    this.gfx = scene.add
-      .graphics()
-      .setDepth(18)
-      .setScrollFactor(0);
+    // Persistent graphics layer: screen-space (never scrolls), depth 18 — above
+    // the night shadow-mask (15), below the death banner (20).
+    this.gfx = scene.add.graphics().setDepth(18).setScrollFactor(0);
 
-    // Kill browser gesture handling over the canvas (scroll/zoom/pull-refresh)
-    // so drags always reach the joystick. The React container sets the same
-    // property on its wrapper; this covers the canvas element itself.
+    // Kill browser gesture handling over the canvas so drags reach us.
     scene.game.canvas.style.touchAction = "none";
 
     const input = scene.input;
@@ -135,14 +144,24 @@ export class TouchInput {
     input.on("pointerup", this.handleUp, this);
     input.on("pointerupoutside", this.handleUp, this);
 
-    // Show immediately on touch-first devices; desktop stays clean.
     this.visible = this.detectCoarsePointer();
     this.resize(scene.scale.width, scene.scale.height);
   }
 
   /**
-   * Recompute the joystick/button anchors from the live viewport size. Cheap
-   * no-op when nothing changed, so the scene can call this every frame safely.
+   * Per-frame hook (the scene calls this from update with `time.now`): drives
+   * D-pad hold-to-repeat. Cheap no-op when nothing is held.
+   */
+  tick(now: number): void {
+    const hold = this.dpadHold;
+    if (!hold || now < hold.nextRepeatAt) return;
+    this.emitStep(hold.dir);
+    hold.nextRepeatAt = now + HOLD_REPEAT_MS;
+  }
+
+  /**
+   * Recompute the D-pad/button anchors from the live viewport. Cheap no-op when
+   * nothing changed, so the scene can call this every frame safely.
    */
   resize(w: number, h: number): void {
     if (w <= 0 || h <= 0 || (w === this.lastW && h === this.lastH)) return;
@@ -151,35 +170,31 @@ export class TouchInput {
 
     const m = Math.min(w, h);
 
-    // Joystick: bottom-left, sized relative to the short edge so it scales
-    // from small phones to tablets without clipping.
-    this.joyR = Phaser.Math.Clamp(m * 0.13, 44, 72);
-    this.opts.joystick.x = this.joyX = Math.max(this.joyR + 16, w * 0.14);
-    this.opts.joystick.y = this.joyY = h - this.joyR - 84;
-    this.opts.joystick.radius = this.joyR;
+    // --- D-pad (bottom-left): four circular arms in a plus -------------------
+    const r = Phaser.Math.Clamp(m * 0.082, 28, 44);
+    const spacing = r * 1.5;
+    const padX = spacing + r + 16;
+    const padY = h - spacing - r - 40;
+    this.dpad.up = { x: padX, y: padY - spacing, r };
+    this.dpad.down = { x: padX, y: padY + spacing, r };
+    this.dpad.left = { x: padX - spacing, y: padY, r };
+    this.dpad.right = { x: padX + spacing, y: padY, r };
 
-    // Action cluster: bottom-right. Attack is the big primary button; dodge
-    // sits up-left of it; inventory (bag) stacks above attack.
+    // --- Action cluster (bottom-right) ---------------------------------------
     const ar = Phaser.Math.Clamp(m * 0.09, 30, 46);
-    if (this.opts.buttons.attack) {
-      this.attackBtn.x = this.opts.buttons.attack.x = w - ar - 20;
-      this.attackBtn.y = this.opts.buttons.attack.y = h - ar - 60;
-      this.attackBtn.r = ar;
-    }
+    this.attackBtn.x = w - ar - 20;
+    this.attackBtn.y = h - ar - 60;
+    this.attackBtn.r = ar;
 
     const dr = Math.round(ar * 0.78);
-    if (this.opts.buttons.dodge) {
-      this.dodgeBtn.x = this.opts.buttons.dodge.x = w - ar * 2 - dr - 38;
-      this.dodgeBtn.y = this.opts.buttons.dodge.y = h - dr - 88;
-      this.dodgeBtn.r = dr;
-    }
+    this.dodgeBtn.x = w - ar * 2 - dr - 38;
+    this.dodgeBtn.y = h - dr - 88;
+    this.dodgeBtn.r = dr;
 
     const ir = Math.round(ar * 0.6);
-    if (this.opts.buttons.inventory) {
-      this.invBtn.x = this.opts.buttons.inventory.x = w - ar - 20;
-      this.invBtn.y = this.opts.buttons.inventory.y = h - ar * 2 - ir - 96;
-      this.invBtn.r = ir;
-    }
+    this.invBtn.x = w - ar - 20;
+    this.invBtn.y = h - ar * 2 - ir - 96;
+    this.invBtn.r = ir;
 
     this.redraw();
   }
@@ -201,49 +216,60 @@ export class TouchInput {
   // --- pointer handling ------------------------------------------------------
 
   private handleDown(p: Phaser.Input.Pointer): void {
-    // Mouse/pen belong to the desktop path (keyboard + click-to-restart);
-    // the touch layer only listens to real touches.
+    // Mouse/pen belong to the desktop path; the touch layer only listens to real
+    // touches. While a modal is open, ignore everything (the DOM overlay usually
+    // blocks the canvas first — this is the engine-side guarantee).
     if (!p.wasTouch) return;
     if (!this.everTouched) {
       this.everTouched = true;
-      this.visible = true; // touch-capable laptop: reveal the controls now
+      this.visible = true;
     }
     if (!this.visible) return;
+    if (!isWorldInputEnabled()) return;
 
-    // Buttons first — they sit clear of the joystick zone, so order is safe.
+    // D-pad arms first (tap = one step; start hold-to-repeat).
+    const dir = this.hitDpad(p);
+    if (dir) {
+      this.emitStep(dir);
+      const now = this.scene ? this.scene.time.now : 0;
+      this.dpadHold = { dir, pointerId: p.id, nextRepeatAt: now + HOLD_DELAY_MS };
+      this.redraw();
+      return;
+    }
+
+    // Action buttons.
     if (this.hitButton(p, this.attackBtn, "attack")) return;
     if (this.hitButton(p, this.dodgeBtn, "dodge")) return;
     if (this.hitButton(p, this.invBtn, "inventory")) return;
 
-    // Joystick: generous grab zone (1.6x the drawn radius) so a thumb landing
-    // anywhere near the stick starts a drag instead of a dead tap.
-    const dx = p.x - this.joyX;
-    const dy = p.y - this.joyY;
-    const grab = this.joyR * 1.6;
-    if (dx * dx + dy * dy <= grab * grab && this.joyPointerId === null) {
-      this.joyPointerId = p.id;
-      this.flickFired = false;
-      this.setKnob(dx, dy);
-      this.emitFlick();
-      this.redraw();
+    // Otherwise: begin a world gesture (swipe / tap), if none is already tracking.
+    if (this.gesture === null) {
+      this.gesture = {
+        pointerId: p.id,
+        startX: p.x,
+        startY: p.y,
+        startTime: this.scene ? this.scene.time.now : 0,
+        swipeFired: false,
+      };
     }
   }
 
   private handleMove(p: Phaser.Input.Pointer): void {
-    if (this.joyPointerId === null || p.id !== this.joyPointerId) return;
-    this.setKnob(p.x - this.joyX, p.y - this.joyY);
-    this.emitFlick();
-    this.redraw();
+    const g = this.gesture;
+    if (!g || p.id !== g.pointerId || g.swipeFired) return;
+    const dx = p.x - g.startX;
+    const dy = p.y - g.startY;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < SWIPE_THRESHOLD) return;
+    // Dominant axis wins; fire ONE step and latch until release.
+    g.swipeFired = true;
+    if (Math.abs(dx) >= Math.abs(dy)) this.cb.step(dx > 0 ? 1 : -1, 0);
+    else this.cb.step(0, dy > 0 ? 1 : -1);
   }
 
   private handleUp(p: Phaser.Input.Pointer): void {
     let changed = false;
-    if (this.joyPointerId !== null && p.id === this.joyPointerId) {
-      this.joyPointerId = null;
-      this.knobX = 0;
-      this.knobY = 0;
-      this.flickFired = false;
-      this.cb.move(null);
+    if (this.dpadHold && p.id === this.dpadHold.pointerId) {
+      this.dpadHold = null;
       changed = true;
     }
     const pressed = this.pressedBy.get(p.id);
@@ -251,51 +277,34 @@ export class TouchInput {
       this.pressedBy.delete(p.id);
       changed = true;
     }
+    const g = this.gesture;
+    if (g && p.id === g.pointerId) {
+      if (!g.swipeFired && isWorldInputEnabled()) this.cb.worldTap(p);
+      this.gesture = null;
+      changed = true;
+    }
     if (changed) this.redraw();
   }
 
-  // --- joystick math ---------------------------------------------------------
+  // --- hit testing ------------------------------------------------------------
 
-  /** Clamp the knob inside the base ring and remember its offset. */
-  private setKnob(dx: number, dy: number): void {
-    const max = this.joyR * 0.85;
-    const len = Math.hypot(dx, dy);
-    if (len <= max || len === 0) {
-      this.knobX = dx;
-      this.knobY = dy;
-    } else {
-      this.knobX = (dx / len) * max;
-      this.knobY = (dy / len) * max;
+  /** True (and returns the direction) when the pointer landed on a D-pad arm. */
+  private hitDpad(p: Phaser.Input.Pointer): DpadDir | null {
+    const order: DpadDir[] = ["up", "down", "left", "right"];
+    for (const dir of order) {
+      const b = this.dpad[dir];
+      const hr = b.r * 1.25; // forgiving hit radius for small thumbs
+      const dx = p.x - b.x;
+      const dy = p.y - b.y;
+      if (dx * dx + dy * dy <= hr * hr) return dir;
     }
+    return null;
   }
 
-  /**
-   * Edge-triggered flick detection (turn-based movement): the moment the
-   * thumb deflects past 60% of the knob's travel, fire ONE step along the
-   * dominant axis and latch. The latch re-arms only once the thumb returns
-   * near centre (<30%), so holding the stick tilted never queues extra
-   * moves, but a quick flick-back-and-flick walks twice.
-   */
-  private emitFlick(): void {
-    const max = this.joyR * 0.85;
-    const len = Math.hypot(this.knobX, this.knobY);
-    if (!this.flickFired && len >= max * 0.6) {
-      const sx = Math.abs(this.knobX) >= Math.abs(this.knobY) ? Math.sign(this.knobX) : 0;
-      const sy = sx === 0 ? Math.sign(this.knobY) : 0;
-      this.flickFired = true;
-      this.cb.move(new Phaser.Math.Vector2(sx, sy));
-    } else if (this.flickFired && len < max * 0.3) {
-      this.flickFired = false; // re-arm for the next flick
-    }
-  }
-
-  // --- buttons ---------------------------------------------------------------
-
-  /** True (and fires the callback) when the pointer landed inside the button. */
-  private hitButton(p: Phaser.Input.Pointer, btn: { x: number; y: number; r: number }, name: ButtonName): boolean {
+  /** True (and fires the callback) when the pointer landed inside a button. */
+  private hitButton(p: Phaser.Input.Pointer, btn: Btn, name: ButtonName): boolean {
     const dx = p.x - btn.x;
     const dy = p.y - btn.y;
-    // Slightly forgiving hit radius (1.15x) for small thumbs.
     const r = btn.r * 1.15;
     if (dx * dx + dy * dy > r * r) return false;
     this.pressedBy.set(p.id, name);
@@ -306,11 +315,22 @@ export class TouchInput {
     return true;
   }
 
+  private emitStep(dir: DpadDir): void {
+    if (dir === "up") this.cb.step(0, -1);
+    else if (dir === "down") this.cb.step(0, 1);
+    else if (dir === "left") this.cb.step(-1, 0);
+    else this.cb.step(1, 0);
+  }
+
   private isPressed(name: ButtonName): boolean {
     for (const pressed of this.pressedBy.values()) {
       if (pressed === name) return true;
     }
     return false;
+  }
+
+  private isHolding(dir: DpadDir): boolean {
+    return this.dpadHold !== null && this.dpadHold.dir === dir;
   }
 
   // --- rendering -------------------------------------------------------------
@@ -330,58 +350,77 @@ export class TouchInput {
     g.clear();
     if (!this.visible) return;
 
-    this.drawJoystick(g);
+    this.drawDpad(g);
     this.drawButton(g, this.attackBtn, 0xd94f3d, this.isPressed("attack"), "sword");
     this.drawButton(g, this.dodgeBtn, 0x6b9fd8, this.isPressed("dodge"), "dash");
     this.drawButton(g, this.invBtn, 0xffd166, this.isPressed("inventory"), "bag");
   }
 
-  private drawJoystick(g: Phaser.GameObjects.Graphics): void {
-    const { joyX, joyY, joyR } = this;
+  private drawDpad(g: Phaser.GameObjects.Graphics): void {
+    // Faint hub connecting the arms (reads as one D-pad, not four loose dots).
+    const cx = (this.dpad.left.x + this.dpad.right.x) / 2;
+    const cy = (this.dpad.up.y + this.dpad.down.y) / 2;
+    const arm = this.dpad.up.r;
+    g.fillStyle(0x0a0a0c, 0.22);
+    g.fillRoundedRect(cx - arm * 1.4, cy - arm * 1.4, arm * 2.8, arm * 2.8, arm * 0.5);
 
-    // Base: dark translucent disc with a parchment ring.
-    g.fillStyle(0x0a0a0c, 0.3);
-    g.fillCircle(joyX, joyY, joyR);
-    g.lineStyle(2, 0xe7d9c7, 0.4);
-    g.strokeCircle(joyX, joyY, joyR);
-
-    // Inner guide ring (the knob's travel limit).
-    g.lineStyle(1, 0xe7d9c7, 0.18);
-    g.strokeCircle(joyX, joyY, joyR * 0.85);
-
-    // Knob: follows the finger, clamped inside the base.
-    g.fillStyle(0xe7d9c7, this.joyPointerId === null ? 0.4 : 0.6);
-    g.fillCircle(joyX + this.knobX, joyY + this.knobY, joyR * 0.42);
-    g.lineStyle(2, 0x0a0a0c, 0.5);
-    g.strokeCircle(joyX + this.knobX, joyY + this.knobY, joyR * 0.42);
+    this.drawDpadArm(g, this.dpad.up, "up");
+    this.drawDpadArm(g, this.dpad.down, "down");
+    this.drawDpadArm(g, this.dpad.left, "left");
+    this.drawDpadArm(g, this.dpad.right, "right");
   }
 
-  private drawButton(
-    g: Phaser.GameObjects.Graphics,
-    btn: { x: number; y: number; r: number },
-    color: number,
-    pressed: boolean,
-    glyph: "sword" | "dash" | "bag",
-  ): void {
+  private drawDpadArm(g: Phaser.GameObjects.Graphics, b: Btn, dir: DpadDir): void {
+    const held = this.isHolding(dir);
+    // Disc: brighter while held.
+    g.fillStyle(0xe7d9c7, held ? 0.5 : 0.24);
+    g.fillCircle(b.x, b.y, b.r);
+    g.lineStyle(2, 0x0a0a0c, held ? 0.7 : 0.45);
+    g.strokeCircle(b.x, b.y, b.r);
+
+    // Arrow glyph pointing outward.
+    const ink = 0x241a06;
+    g.fillStyle(ink, 0.95);
+    const s = b.r * 0.42; // arrow half-size
+    g.beginPath();
+    if (dir === "up") {
+      g.moveTo(b.x, b.y - s);
+      g.lineTo(b.x - s, b.y + s * 0.7);
+      g.lineTo(b.x + s, b.y + s * 0.7);
+    } else if (dir === "down") {
+      g.moveTo(b.x, b.y + s);
+      g.lineTo(b.x - s, b.y - s * 0.7);
+      g.lineTo(b.x + s, b.y - s * 0.7);
+    } else if (dir === "left") {
+      g.moveTo(b.x - s, b.y);
+      g.lineTo(b.x + s * 0.7, b.y - s);
+      g.lineTo(b.x + s * 0.7, b.y + s);
+    } else {
+      g.moveTo(b.x + s, b.y);
+      g.lineTo(b.x - s * 0.7, b.y - s);
+      g.lineTo(b.x - s * 0.7, b.y + s);
+    }
+    g.closePath();
+    g.fillPath();
+  }
+
+  private drawButton(g: Phaser.GameObjects.Graphics, btn: Btn, color: number, pressed: boolean, glyph: "sword" | "dash" | "bag"): void {
     const { x, y, r } = btn;
 
-    // Disc: brighter while held.
     g.fillStyle(color, pressed ? 0.6 : 0.32);
     g.fillCircle(x, y, r);
     g.lineStyle(2, 0xe7d9c7, pressed ? 0.8 : 0.5);
     g.strokeCircle(x, y, r);
 
-    const ink = glyph === "bag" ? 0x241a06 : 0xf3e2ce; // dark ink on gold, light elsewhere
+    const ink = glyph === "bag" ? 0x241a06 : 0xf3e2ce;
     g.lineStyle(Math.max(2, r * 0.09), ink, 0.95);
 
     if (glyph === "sword") {
-      // Blade + crossguard + pommel, pointing up.
       g.lineBetween(x, y + r * 0.5, x, y - r * 0.55);
       g.lineBetween(x - r * 0.32, y - r * 0.12, x + r * 0.32, y - r * 0.12);
       g.fillStyle(ink, 0.95);
       g.fillCircle(x, y + r * 0.55, r * 0.09);
     } else if (glyph === "dash") {
-      // Double chevron — the classic "roll/dash" mark.
       const c = r * 0.34;
       g.beginPath();
       g.moveTo(x - c, y - c);
@@ -394,7 +433,6 @@ export class TouchInput {
       g.lineTo(x + c * 0.1, y + c);
       g.strokePath();
     } else {
-      // Bag: rounded body + handle arc.
       g.fillStyle(ink, 0.95);
       g.fillRoundedRect(x - r * 0.42, y - r * 0.12, r * 0.84, r * 0.62, r * 0.12);
       g.beginPath();

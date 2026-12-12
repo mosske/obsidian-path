@@ -78,6 +78,24 @@ export interface ItemLight {
   flicker?: { amplitude: number; speed: number };
 }
 
+/**
+ * The visual + behavioral flavor of a ranged shot (Milestone 4, §2h). The scene
+ * tweens a glowing projectile of this color from hero to target and applies the
+ * weapon's damage on impact; `kind` picks the motion/after-effect:
+ *  - `arrow`     — fast, plain, single-target.
+ *  - `magic`     — arcane bolt, single-target.
+ *  - `fire`      — burning ember, single-target.
+ *  - `lightning` — very fast; on impact it CHAINS to a nearby foe for half damage.
+ * Ammo is unlimited by design — there is no ammo counter anywhere in the model.
+ */
+export interface ProjectileFlavor {
+  kind: "arrow" | "magic" | "fire" | "lightning";
+  /** Hex color (0xRRGGBB) of the projectile core + glow. */
+  color: number;
+  /** Travel speed in px/s (higher = snappier shot). Default ~560. */
+  speed?: number;
+}
+
 export interface ItemDef {
   key: string;
   name: string;
@@ -93,6 +111,14 @@ export interface ItemDef {
    * pouches carry none — they are carried, not worn for power.
    */
   bonuses?: ItemBonuses;
+  /**
+   * Attack style (Milestone 4, §2h): "ranged" weapons fire a projectile at a
+   * target within bow/spell range instead of swinging a melee arc. Undefined or
+   * "melee" = the classic swing. Unlimited ammo by design.
+   */
+  attackKind?: "melee" | "ranged";
+  /** Projectile flavor for ranged weapons (shot color/speed/kind). */
+  projectile?: ProjectileFlavor;
   /** Placeholder procedural-art accent color (final pixel sheets replace this). */
   color: string;
 }
@@ -169,7 +195,52 @@ export const ITEMS: Record<string, ItemDef> = {
     value: 30,
     stats: { attack: 2 },
     bonuses: { stats: { dex: 2 }, derived: { rangedPower: 2 } },
+    // The ranger's opener: looses plain arrows at range (unlimited quiver).
+    attackKind: "ranged",
+    projectile: { kind: "arrow", color: 0xe8d9b0, speed: 720 },
     color: "#5b3a29",
+  },
+  moonlit_bow: {
+    key: "moonlit_bow",
+    name: "Moonlit Bow",
+    kind: "weapon",
+    rarity: "rare",
+    value: 55,
+    stats: { attack: 3 },
+    bonuses: { stats: { dex: 3 }, derived: { rangedPower: 3 } },
+    // Cold moonlight nocked into every arrow — a pale arcane trail.
+    light: { color: 0x9fd8ff, radius: 70, intensity: 0.5 },
+    attackKind: "ranged",
+    projectile: { kind: "magic", color: 0x9fd8ff, speed: 780 },
+    color: "#bfe3ff",
+  },
+  ember_staff: {
+    key: "ember_staff",
+    name: "Ember Staff",
+    kind: "weapon",
+    rarity: "rare",
+    value: 60,
+    stats: { attack: 3 },
+    bonuses: { stats: { int: 3 }, derived: { spellPower: 2 } },
+    // Hurls burning embers; the staff-tip smoulders as it charges each shot.
+    light: { color: 0xff7a4d, radius: 100, intensity: 0.85, flicker: { amplitude: 0.15, speed: 6.5 } },
+    attackKind: "ranged",
+    projectile: { kind: "fire", color: 0xff7a4d, speed: 520 },
+    color: "#ff7a4d",
+  },
+  stormcaller: {
+    key: "stormcaller",
+    name: "Stormcaller",
+    kind: "weapon",
+    rarity: "legendary",
+    value: 95,
+    stats: { attack: 4 },
+    bonuses: { stats: { int: 2, dex: 2 }, derived: { spellPower: 3 } },
+    // A rod of trapped storm: each bolt arcs onward to a nearby foe.
+    light: { color: 0xbfe8ff, radius: 110, intensity: 0.9, flicker: { amplitude: 0.2, speed: 9 } },
+    attackKind: "ranged",
+    projectile: { kind: "lightning", color: 0xbfe8ff, speed: 1200 },
+    color: "#7ab8ff",
   },
   // Role-starter weapons: plain but flavored, so each role opens with gear that
   // hints at its stats (the staff nudges INT, the mace is simply heavy).
@@ -183,6 +254,9 @@ export const ITEMS: Record<string, ItemDef> = {
     bonuses: { stats: { int: 1 } },
     // Apprentice staves cradle a faint warding glow — steady, not flickering.
     light: { color: 0xd8b46a, radius: 70, intensity: 0.45 },
+    // The wizard's opener: a weak but reliable arcane bolt (unlimited mana).
+    attackKind: "ranged",
+    projectile: { kind: "magic", color: 0xd8b46a, speed: 560 },
     color: "#6e5a3a",
   },
   pilgrims_mace: {
@@ -468,6 +542,7 @@ export const DROPS: Record<string, DropEntry[]> = {
     { key: "ember_shard_blade", weight: 25 },
     { key: "swiftroot_tea", weight: 20 },
     { key: "wanderers_pack", weight: 10 },
+    { key: "ember_staff", weight: 8 },
   ],
   frostWight: [
     { key: "frost_brew", weight: 40 },
@@ -487,6 +562,7 @@ export const DROPS: Record<string, DropEntry[]> = {
     { key: "roast_meat", weight: 30 },
     { key: "traveler_clothes", weight: 20 },
     { key: "ember_tonic", weight: 10 },
+    { key: "moonlit_bow", weight: 8 },
   ],
   brute: [
     { key: "obsidian_edge", weight: 35 },

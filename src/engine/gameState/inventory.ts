@@ -151,6 +151,35 @@ export class InventoryStore {
   }
 
   /**
+   * Owned templates that can fill `slot` (i.e. every owned item whose `kind`
+   * matches). Used by the Paper Doll's tap-to-cycle gear (Milestone 5, §2h):
+   * e.g. the helm slot lists Leather Cap + Iron Helm so a tap swaps between them.
+   */
+  ownedForSlot(slot: ItemKind): ItemDef[] {
+    return this.items.filter((i) => i.kind === slot);
+  }
+
+  /**
+   * Cycle the equipped item in `slot` to the next owned template of that kind
+   * (Milestone 5, §2h). With nothing equipped it equips the first owned item;
+   * each further tap advances through the owned list (wrapping). With no owned
+   * items the slot is cleared. Returns the newly equipped template, or null when
+   * the slot ended up empty.
+   */
+  cycleSlot(slot: ItemKind): ItemDef | null {
+    const owned = this.ownedForSlot(slot);
+    if (owned.length === 0) {
+      this.equipped[slot] = null;
+      return null;
+    }
+    const current = this.equipped[slot];
+    const idx = owned.findIndex((i) => i.key === current);
+    const next = owned[(idx + 1) % owned.length];
+    this.equipped[slot] = next.key;
+    return next;
+  }
+
+  /**
    * Use a consumable by key: restore vitality via the player ref (when it
    * heals), then consume it. A consumable may heal, buff, or both — buff-only
    * items (tea, mead, draughts) are valid uses too. The onUseConsumable hook

@@ -14,6 +14,10 @@ import { RestModal } from "@/components/ui/RestModal";
 import { ShopModal } from "@/components/ui/ShopModal";
 import { QuestDialog } from "@/components/ui/QuestDialog";
 import { getQuestSystem, QUEST_UPDATE_EVENT, type QuestView } from "@/engine/gameState/quests";
+// Pure module (no Phaser/React): the engine-side modal input gate. Flipping it
+// off while any overlay is open guarantees taps can never leak into the world,
+// even if a DOM backdrop were ever missed.
+import { setWorldInputEnabled } from "@/engine/gameState/uiInput";
 // Type-only import: erased at compile time, so the (phaser-backed) SiteManager
 // never enters the SSR graph through this statically-imported component.
 import type { SiteInteractPayload } from "@/engine/world/SiteManager";
@@ -184,6 +188,19 @@ export default function GamePage() {
     window.addEventListener("obsidian-interact", onInteract);
     return () => window.removeEventListener("obsidian-interact", onInteract);
   }, []);
+
+  // --- Modal input lock (M4, §2h) ---------------------------------------------
+  // Whenever ANY overlay is on screen (rest, shop, quest dialog, inventory,
+  // character sheet, or the character-creation gate), world input is disabled
+  // engine-side so taps/swipes can never act on the game underneath. The DOM
+  // backdrops already catch pointer events; this is the belt-and-braces gate
+  // the Phaser scene + TouchInput check before acting.
+  const anyModalOpen = restOpen || npc !== null || invOpen || charOpen || needsCreation;
+  useEffect(() => {
+    setWorldInputEnabled(!anyModalOpen);
+    // Re-arm on unmount so a torn-down game never leaves input locked.
+    return () => setWorldInputEnabled(true);
+  }, [anyModalOpen]);
 
   const [questView, setQuestView] = useState<QuestView | null>(() => getQuestSystem().view());
   const [questToast, setQuestToast] = useState<string | null>(null);

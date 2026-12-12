@@ -12,6 +12,7 @@ import { CharacterStore } from "../gameState/character";
 import {
   dodgeCooldownMs,
   meleeDamageBonus,
+  rangedDamageBonus,
   maxVitalityFromCon,
   mergeBonuses,
   speedMultiplier,
@@ -36,11 +37,13 @@ import { StatusEffectSystem } from "../systems/statusEffects";
 import { WardenManager } from "../gameState/wardens";
 import { Boss, BossDef } from "../entities/boss";
 import { STARTING_GEAR, ITEMS } from "../items/item";
-import type { ItemDef } from "../items/item";
+import type { ItemDef, ProjectileFlavor } from "../items/item";
 import { SiteManager } from "../world/SiteManager";
-import { generateSites } from "../world/sites";
+import { generateSites, worldToTile } from "../world/sites";
+import { findPath } from "../world/pathfind";
 import { getTownState } from "../gameState/townState";
 import { getQuestSystem } from "../gameState/quests";
+import { isWorldInputEnabled } from "../gameState/uiInput";
 
 /**
  * Fold every equipped item's bonuses into one ItemBonuses block (the shape the
@@ -123,6 +126,19 @@ export class GameScene extends Phaser.Scene {
   private _clockPersistMs = 0;
   /** Sleep & Wait: active time-lapse state — the clock races to the target hour. */
   private readonly _lapse = { totalHours: 0, consumed: 0, totalMs: 0, elapsedMs: 0 };
+
+  /**
+   * Smart-targeting state (Milestone 4, §2h). `walkPath` is the remaining tile
+   * path for tap-to-move (one tile consumed per player turn); `engageTarget` is
+   * a tapped enemy to approach + auto-attack until it dies. Both are cancelled by
+   * any manual input (D-pad/swipe/attack button) so the hero never fights the
+   * player's thumb.
+   */
+  private walkPath: { tx: number; tz: number }[] | null = null;
+  private engageTarget: Enemy | null = null;
+  /** Respawn grace (ms): ignore world taps briefly after revival so the respawn
+   *  tap doesn't also register as a move/target command. */
+  private _respawnGraceUntil = 0;
 
   /** Viewport size, set once in create() and reused by the respawn callback. */
   private viewW = 0;
@@ -403,34 +419,29 @@ export class GameScene extends Phaser.Scene {
       };
     });
 
-    // On-screen touch controls: a virtual joystick (bottom-left) plus three
-    // action buttons (right). Decoupled from movement so keyboard and touch
+    // On-screen touch controls (Milestone 4, §2h): a 4-way D-pad (bottom-left),
+    // swipe-to-step + tap-to-target gestures across the world, and three action
+    // buttons (bottom-right). Decoupled from movement so keyboard and touch
     // coexist on desktop; only touch drives input on mobile. Anchors auto-scale
     // to the viewport, so they never clip across portrait/landscape phones.
-    this.touch = new TouchInput(
-      {
-        joystick: { x: 0, y: 0, radius: 64 },
-        buttons: {
-          attack: { x: 0, y: 0 },
-          dodge: { x: 0, y: 0 },
-          inventory: { x: 0, y: 0 },
-        },
-      },
-      {
-        // Turn-based: the joystick fires ONE edge-triggered step per flick
-        // (dominant axis), never a held-down stream of moves.
-        move: (v) => {
-          if (v) this.submitStep(Math.sign(v.x), Math.sign(v.y));
-        },
-        attack: () => this.submitAttack(),
-        dodge: () => this.submitDodge(),
-        // Opening the panel is a React UI concern, so signal it via a decoupled
-        // event; page.tsx listens and flips its local open-state. Saving still
-        // works from the panel's Save button (engine-owned).
-        inventory: () => window.dispatchEvent(new CustomEvent("obsidian-inventory-toggle")),
-      }
-    );
+    this.touch = new TouchInput({
+      // Turn-based: a D-pad tap / hold-repeat / swipe each fire ONE step through
+      // the same submitStep the keyboard uses (the director drops off-turn calls).
+      step: (dx, dy) => this.submitStep(dx, dy),
+      attack: () => this.submitAttack(),
+      dodge: () => this.submitDodge(),
+      // A world tap (open ground, not a control): route to move/engage/interact.
+      worldTap: (pointer) => this.onWorldTap(pointer),
+      // Opening the panel is a React UI concern, so signal it via a decoupled
+      // event; page.tsx listens and flips its local open-state. Saving still
+      // works from the panel's Save button (engine-owned).
+      inventory: () => window.dispatchEvent(new CustomEvent("obsidian-inventory-toggle")),
+    });
     this.touch.bind(this); // attach pointer listeners to THIS scene
+    // Explicit teardown (M4): drop the D-pad/button graphics + pointer listeners
+    // when the scene is destroyed, mirroring the siteManager/effects cleanup so a
+    // scene restart never leaks a stale control layer.
+    this.events.on("destroy", () => this.touch?.destroy());
 
     // Keyboard intents (desktop): WASD/arrows step, Space/J attack,
     // Shift/K dodge, E wait. Every handler funnels through the same
@@ -488,7 +499,7 @@ export class GameScene extends Phaser.Scene {
         const onDeathButton = this.deathButtons
           ? hits.some((o) => o === this.deathButtons?.respawn || o === this.deathButtons?.menu)
           : false;
-        if (!onDeathButton) void this.gameManager.respawn();
+        if (!onDeathButton) this.respawnWithGrace();
       } else if (!pointer.wasTouch) {
         // Site objects (NPC tap zones) consume their own taps — a click on
         // one must not also swing the sword (overhaul M3).
@@ -529,7 +540,7 @@ export class GameScene extends Phaser.Scene {
       .setOrigin(0.5).setDepth(21).setScrollFactor(0)
       .setInteractive({ useHandCursor: true })
       .setVisible(false);
-    respawnBtn.on("pointerdown", () => { void this.gameManager.respawn(); });
+    respawnBtn.on("pointerdown", () => { this.respawnWithGrace(); });
     menuBtn.on("pointerdown", () => {
       window.dispatchEvent(new CustomEvent("obsidian-exit"));
     });
@@ -591,11 +602,17 @@ export class GameScene extends Phaser.Scene {
     }
 
     // Keep the on-screen touch controls glued to the live viewport (RESIZE
-    // scale mode): cheap no-op unless the dimensions actually changed.
+    // scale mode): cheap no-op unless the dimensions actually changed. Also
+    // pump the D-pad hold-to-repeat timer (Milestone 4).
     if (this.touch) {
       const vp = this.viewportSize();
       this.touch.resize(vp.w, vp.h);
+      this.touch.tick(this.time.now);
     }
+
+    // Smart-targeting (Milestone 4): consume one queued tap-to-move step or
+    // engage action each time the loop hands initiative back to the player.
+    this.advanceAutoActions();
 
     // Decay shake + fade flash overlay each frame.
     const now = (this.scene as unknown as { time?: { now: number } }).time?.now ?? 0;
@@ -723,6 +740,13 @@ export class GameScene extends Phaser.Scene {
 
   /** One tile-step in a cardinal direction (grid-snapped by the player). */
   private submitStep(dx: number, dy: number): void {
+    // Manual movement cancels any queued tap-to-move / engage command.
+    this.cancelAutoActions();
+    this.doStep(dx, dy);
+  }
+
+  /** The actual step (shared by manual input and auto-walk); no-op off-turn. */
+  private doStep(dx: number, dy: number): void {
     if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
     if (dx === 0 && dy === 0) return;
     this.director.setPhase("resolving");
@@ -732,28 +756,55 @@ export class GameScene extends Phaser.Scene {
   }
 
   /**
-   * Melee swing in the facing direction. QoL: if a foe stands within reach,
-   * the hero auto-turns to face the nearest one before swinging, so thumbs
-   * and keyboards both land hits without pixel-hunting.
+   * Attack the best target in weapon range. QoL: the hero auto-turns to face it,
+   * so thumbs and keyboards both land hits without pixel-hunting. Manual attack
+   * cancels any queued tap-to-move / engage command.
    */
   private submitAttack(): void {
+    this.cancelAutoActions();
     if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
-    const target = this.nearestEnemyInReach();
+    this.performAttack(this.bestAttackTarget());
+  }
+
+  /**
+   * Attack a specific foe (the engage target). Faces it, then resolves as melee
+   * or a ranged projectile depending on the equipped weapon.
+   */
+  private submitAttackAt(target: Enemy): void {
+    if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
+    this.performAttack(target);
+  }
+
+  /**
+   * Resolve one attack action: face `target` (if any), then swing a melee arc or
+   * fire a projectile based on the equipped weapon's `attackKind`. Hands the
+   * initiative to the enemy phase once the hit lands.
+   */
+  private performAttack(target: Enemy | null): void {
+    if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
     if (target) {
       this.player.faceDirection(target.x - this.player.x, target.y - this.player.y);
     }
+    const weapon = this.equippedWeapon();
     this.director.setPhase("resolving");
-    this.player.playAttack(() => {
-      // Damage lands at the foes' current positions; the CombatSystem's next
-      // maintenance frame reaps the dead (loot, XP, death burst, despawn).
-      this.player.resolveMeleeHits(this.combat.aliveEnemies());
-      if (this.audio.enabled) this.audio.onSfx("attack");
-      this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
-    });
+    if (weapon?.attackKind === "ranged" && target) {
+      this.fireRangedAttack(weapon, target, () => {
+        this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
+      });
+    } else {
+      this.player.playAttack(() => {
+        // Damage lands at the foes' current positions; the CombatSystem's next
+        // maintenance frame reaps the dead (loot, XP, death burst, despawn).
+        this.player.resolveMeleeHits(this.combat.aliveEnemies());
+        if (this.audio.enabled) this.audio.onSfx("attack");
+        this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
+      });
+    }
   }
 
   /** Dodge: hop one tile and go invulnerable through the whole enemy phase. */
   private submitDodge(): void {
+    this.cancelAutoActions();
     if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
     this.director.setPhase("resolving");
     this.player.dodgeHop(TURN_STEP_MS, () => {
@@ -763,6 +814,7 @@ export class GameScene extends Phaser.Scene {
 
   /** Wait in place: forfeit the swing, hand the initiative straight over. */
   private submitWait(): void {
+    this.cancelAutoActions();
     if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
     this.director.setPhase("resolving");
     this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
@@ -799,19 +851,306 @@ export class GameScene extends Phaser.Scene {
     next();
   }
 
-  /** The nearest living foe within melee reach (auto-face target), or null. */
-  private nearestEnemyInReach(): Enemy | null {
+  /**
+   * The nearest living foe within the CURRENT weapon's range (auto-face target),
+   * or null when nothing is in reach. Replaces the old fixed 144px melee check so
+   * a bow/staff can fire at range while a sword still needs adjacency.
+   */
+  private bestAttackTarget(): Enemy | null {
+    const range = this.currentAttackRange();
     let best: Enemy | null = null;
     let bestDist = Infinity;
     for (const e of this.combat.aliveEnemies()) {
       const d = Math.hypot(e.x - this.player.x, e.y - this.player.y);
-      if (d < bestDist) {
+      if (d <= range && d < bestDist) {
         bestDist = d;
         best = e;
       }
     }
-    // 144px comfortably covers the turn grid (orthogonal 64 / diagonal 90).
-    return bestDist <= 144 ? best : null;
+    return best;
+  }
+
+  // --- Smart targeting (Milestone 4, §2h) --------------------------------------
+  //
+  // Tap-to-move and tap-enemy-engage queue a command; the loop consumes one step
+  // (or one attack) each time initiative returns to the player. Any manual input
+  // cancels the queue so the hero never fights the player's thumb.
+
+  /** Drop any queued tap-to-move / engage command (called by manual input). */
+  private cancelAutoActions(): void {
+    this.walkPath = null;
+    this.engageTarget = null;
+  }
+
+  /**
+   * Respawn with a short tap-grace window (M4): on the death overlay a stray
+   * tap — or the tap that killed us — would otherwise instantly restart the
+   * run. We open a 450ms grace before `onWorldTap` accepts new commands.
+   */
+  private respawnWithGrace(): void {
+    this._respawnGraceUntil = this.time.now + 450;
+    void this.gameManager.respawn();
+  }
+
+  /** The equipped weapon's ItemDef (or undefined when the slot is empty). */
+  private equippedWeapon(): ItemDef | undefined {
+    const inv = InventoryStore.getInstance();
+    return inv.equipped.weapon ? inv.find(inv.equipped.weapon) : undefined;
+  }
+
+  /** Melee reach in px (orthogonal 64 / diagonal 90 comfortably covered). */
+  private get meleeReach(): number {
+    return 144;
+  }
+
+  /** Ranged reach in px for bows/staves (~4.5 tiles; unlimited ammo). */
+  private get rangedReach(): number {
+    return 288;
+  }
+
+  /** Current weapon's effective attack range (melee reach or ranged reach). */
+  private currentAttackRange(): number {
+    return this.equippedWeapon()?.attackKind === "ranged" ? this.rangedReach : this.meleeReach;
+  }
+
+  /**
+   * Route a world tap (released on open ground): NPC/site object first (its own
+   * zone already dispatched the dialog — we just avoid double-acting), then an
+   * enemy (engage), then the floor (tap-to-move).
+   */
+  private onWorldTap(pointer: Phaser.Input.Pointer): void {
+    // Ignore taps during the death beat / respawn grace / while a modal is open.
+    if (this.gameManager.isGameOver || !this.player.isAlive) return;
+    if (this.time.now < this._respawnGraceUntil) return;
+    if (!isWorldInputEnabled()) return;
+
+    const wx = pointer.worldX;
+    const wy = pointer.worldY;
+
+    // 1) A site object / NPC tap zone consumed this tap (its own pointerdown
+    //    fired `obsidian-interact`); don't also walk or swing.
+    const onSiteObject = this.siteManager
+      ? this.input.hitTestPointer(pointer).some((o) => this.siteManager?.isInteractive(o))
+      : false;
+    if (onSiteObject) return;
+
+    // 2) Tap an enemy -> engage (approach + auto-attack). Generous tap radius so
+    //    a near-miss on a small foe still counts.
+    const target = this.enemyAtWorld(wx, wy, 44);
+    if (target) {
+      this.walkPath = null;
+      this.engageTarget = target;
+      this.advanceAutoActions(); // act now if it's already the player's turn
+      return;
+    }
+
+    // 3) Tap the floor -> path-find & auto-walk there.
+    this.requestWalkTo(wx, wy);
+  }
+
+  /** The nearest living enemy within `radius` px of a world point, or null. */
+  private enemyAtWorld(wx: number, wy: number, radius: number): Enemy | null {
+    let best: Enemy | null = null;
+    let bestDist = radius;
+    for (const e of this.combat.aliveEnemies()) {
+      const d = Math.hypot(e.x - wx, e.y - wy);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Queue a walk to the world point (wx, wy): A* from the player's tile to the
+   * tapped tile, then one tile consumed per player turn. Unreachable tiles are
+   * ignored (M6 will feed real collision into the walkability probe).
+   */
+  private requestWalkTo(wx: number, wy: number): void {
+    const from = worldToTile(this.player.x, this.player.y);
+    const goal = worldToTile(wx, wy);
+    if (from.tx === goal.tx && from.tz === goal.tz) {
+      this.engageTarget = null;
+      this.walkPath = null;
+      return;
+    }
+    // M4: no collision yet — every tile is walkable. M6 swaps in the solidity grid.
+    const path = findPath(from.tx, from.tz, goal.tx, goal.tz, () => true);
+    if (!path || path.length === 0) {
+      this.engageTarget = null;
+      this.walkPath = null;
+      return;
+    }
+    this.engageTarget = null;
+    this.walkPath = path;
+    this.advanceAutoActions(); // act now if it's already the player's turn
+  }
+
+  /**
+   * Consume ONE queued auto action when the loop hands initiative back to the
+   * player: an engage step/attack takes priority, then a tap-to-move step. No-op
+   * off-turn, while a modal is open, or when nothing is queued.
+   */
+  private advanceAutoActions(): void {
+    if (!this.player.isAlive) return;
+    if (!isWorldInputEnabled()) return;
+    if (!this.director.isPlayerTurn()) return;
+
+    // Engage a tapped enemy: attack when in range, otherwise close the distance.
+    if (this.engageTarget) {
+      if (!this.engageTarget.isAlive) {
+        this.engageTarget = null;
+        return;
+      }
+      const d = Math.hypot(this.engageTarget.x - this.player.x, this.engageTarget.y - this.player.y);
+      if (d <= this.currentAttackRange()) {
+        this.submitAttackAt(this.engageTarget);
+      } else {
+        this.stepTowardWorld(this.engageTarget.x, this.engageTarget.y);
+      }
+      return;
+    }
+
+    // Tap-to-move: walk the next tile of the queued path.
+    if (this.walkPath && this.walkPath.length > 0) {
+      this.advanceWalk();
+    }
+  }
+
+  /** Take the next tile of the tap-to-move path as one step. */
+  private advanceWalk(): void {
+    if (!this.walkPath || this.walkPath.length === 0) return;
+    const next = this.walkPath.shift()!;
+    const cur = worldToTile(this.player.x, this.player.y);
+    const dx = Math.sign(next.tx - cur.tx);
+    const dz = Math.sign(next.tz - cur.tz);
+    if (dx === 0 && dz === 0) {
+      // Already standing on it (shouldn't happen) — drop the rest of the path.
+      this.walkPath = null;
+      return;
+    }
+    this.doStep(dx, dz);
+  }
+
+  /** Step one tile toward a world point on the dominant axis (engage approach). */
+  private stepTowardWorld(wx: number, wy: number): void {
+    const cur = worldToTile(this.player.x, this.player.y);
+    const goal = worldToTile(wx, wy);
+    const dx = goal.tx - cur.tx;
+    const dz = goal.tz - cur.tz;
+    if (dx === 0 && dz === 0) return;
+    let sx = 0;
+    let sz = 0;
+    if (Math.abs(dx) >= Math.abs(dz)) sx = Math.sign(dx);
+    else sz = Math.sign(dz);
+    this.doStep(sx, sz);
+  }
+
+  // --- Ranged projectiles (Milestone 4, §2h) ------------------------------------
+
+  /**
+   * Fire the equipped ranged weapon at `target`: a tweened glowing projectile
+   * whose damage is Range Power + the weapon's attack (unlimited ammo). On
+   * impact the target takes the hit; lightning bolts additionally chain to a
+   * nearby foe. `onDone` runs after the shot resolves (the scene then hands the
+   * initiative to the enemy phase).
+   */
+  private fireRangedAttack(weapon: ItemDef, target: Enemy, onDone: () => void): void {
+    const flavor: ProjectileFlavor = weapon.projectile ?? { kind: "magic", color: 0xffffff };
+    const t = CharacterStore.getInstance().totalStats(equipmentBonuses());
+    const dmg = Math.max(1, 1 + rangedDamageBonus(t.derived.rangedPower) + (weapon.stats?.attack ?? 0));
+    if (this.audio.enabled) this.audio.onSfx("attack");
+    this.spawnProjectile(this.player.x, this.player.y, target, flavor, dmg, onDone);
+  }
+
+  /**
+   * Tween a projectile from (fx, fy) to `target`; on arrival apply `dmg` to the
+   * target (if still alive), chain lightning to a nearby foe, and fire `onHit`.
+   */
+  private spawnProjectile(
+    fx: number,
+    fy: number,
+    target: Enemy,
+    flavor: ProjectileFlavor,
+    dmg: number,
+    onHit: () => void,
+  ): void {
+    const g = this.add.graphics().setDepth(12);
+    const speed = flavor.speed ?? 560;
+    const proj = { x: fx, y: fy };
+    const dur = Math.max(70, (Math.hypot(target.x - fx, target.y - fy) / speed) * 1000);
+    this.tweens.add({
+      targets: proj,
+      x: target.x,
+      y: target.y,
+      duration: dur,
+      ease: "Linear",
+      onUpdate: () => {
+        g.clear();
+        this.drawProjectile(g, proj.x, proj.y, flavor);
+      },
+      onComplete: () => {
+        g.destroy();
+        if (target.isAlive) target.takeDamage(dmg);
+        if (flavor.kind === "lightning") {
+          this.chainLightning(target, flavor, Math.max(1, Math.floor(dmg / 2)));
+        }
+        onHit();
+      },
+    });
+  }
+
+  /** Chain-lightning after-effect: arc to the nearest other foe for `dmg`. */
+  private chainLightning(primary: Enemy, flavor: ProjectileFlavor, dmg: number): void {
+    let best: Enemy | null = null;
+    let bestDist = 160; // chain reach in px (~2.5 tiles)
+    for (const e of this.combat.aliveEnemies()) {
+      if (e === primary || !e.isAlive) continue;
+      const d = Math.hypot(e.x - primary.x, e.y - primary.y);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = e;
+      }
+    }
+    if (!best) return;
+    this.drawLightningArc(primary.x, primary.y, best.x, best.y, flavor.color);
+    best.takeDamage(dmg);
+  }
+
+  /** Draw one glowing projectile core + halo. */
+  private drawProjectile(g: Phaser.GameObjects.Graphics, x: number, y: number, flavor: ProjectileFlavor): void {
+    const c = flavor.color;
+    g.fillStyle(c, 0.22);
+    g.fillCircle(x, y, 8);
+    g.fillStyle(c, 0.95);
+    g.fillCircle(x, y, flavor.kind === "arrow" ? 3 : 4.5);
+    g.lineStyle(1, 0xffffff, 0.5);
+    g.strokeCircle(x, y, flavor.kind === "arrow" ? 3 : 4.5);
+  }
+
+  /** A jagged, fading lightning arc between two world points. */
+  private drawLightningArc(x1: number, y1: number, x2: number, y2: number, color: number): void {
+    const g = this.add.graphics().setDepth(12);
+    const segs = 6;
+    const pts: { x: number; y: number }[] = [];
+    const nx = -(y2 - y1);
+    const ny = x2 - x1;
+    const len = Math.hypot(nx, ny) || 1;
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const jitter = i === 0 || i === segs ? 0 : (Math.random() - 0.5) * 14;
+      pts.push({
+        x: x1 + (x2 - x1) * t + (nx / len) * jitter,
+        y: y1 + (y2 - y1) * t + (ny / len) * jitter,
+      });
+    }
+    g.lineStyle(2, color, 0.9);
+    g.beginPath();
+    g.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
+    g.strokePath();
+    this.tweens.add({ targets: g, alpha: 0, duration: 160, onComplete: () => g.destroy() });
   }
 
   // --- Dynamic point lights (Lighting Phase B) --------------------------------

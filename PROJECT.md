@@ -280,7 +280,7 @@ sequencing rule above. Player is phone-only (no browser automation in sandbox) �
 verification is `npm run typecheck` + `next build` green + deployed-bundle string
 checks, then the player re-tests on device.
 
-### Milestone 4 — Smart tap/swipe controls + targeted combat + modal input lock
+### Milestone 4 — Smart tap/swipe controls + targeted combat + modal input lock — ✅ IMPLEMENTED
 - **4-way D-pad** (replaces the virtual joystick): discrete up/down/left/right
   buttons, hold-to-step, plus **swipe gestures** (swipe up/down/left/right on the
   world = step that way). Tap and swipe are disambiguated by movement distance +
@@ -432,6 +432,43 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **OVERHAUL/UPGRADE M4 — Smart tap/swipe controls + targeted combat + modal
+  input lock (§2h)** — shipped:
+  - **4-way D-pad + swipe** (`entities/TouchInput.ts` fully rewritten): the virtual
+    joystick is gone. Bottom-left D-pad (tap = one step, hold = repeat at 400ms then
+    260ms cadence), swipe-on-world = step on the dominant axis (edge-triggered,
+    latched until release), three action buttons bottom-right (attack / dodge /
+    inventory). Touch-only (`pointer.wasTouch`), screen-space `scrollFactor(0)` at
+    depth 18, anchors auto-scale to the viewport, explicit teardown on scene destroy.
+  - **Smart taps** (`scenes/game.ts`): a world tap routes NPC/site object first (its
+    own `obsidian-interact` zone already fired — de-duped via hit test), then an enemy
+    within 44px → **engage** (approach until in reach, then attack), else the floor →
+    **A\* tap-to-move**. Both queue one command consumed per player turn
+    (`advanceAutoActions` in `update()`); ANY manual input (`submitStep/Attack/Dodge/
+    Wait`) cancels the queue so the hero never fights the thumb. New pure
+    `world/pathfind.ts` (4-way A*, Manhattan heuristic, walkability predicate seam for
+    M6, 4000-node runaway guard, returns path excluding the start tile).
+  - **Ranged combat, unlimited ammo**: `ItemDef` gains `attackKind` + `projectile`
+    (`ProjectileFlavor`: kind/color/speed). `oak_longbow` (arrow), `gnarled_staff`
+    (magic), and three new weapons — `moonlit_bow` (magic), `ember_staff` (fire, imps
+    drop it), `stormcaller` (legendary, **chain lightning** to a nearby foe for half
+    damage; wolves drop the moonlit bow). Ranged reach 288px vs melee 144px; damage =
+    `1 + rangedDamageBonus(rangedPower) + weapon.stats.attack` (new `stats.ts` helper
+    mirroring melee). Tweened glowing projectile on impact; CombatSystem's existing
+    maintenance reaps projectile kills identically to melee (loot/XP/death burst).
+    `shop.ts` dangling keys (`rusty_gladius`/`iron_sword`/`ember_brand` — never defined
+    in ITEMS) removed; vendor stock now real melee + ranged weapons.
+  - **Modal input lock**: new pure `gameState/uiInput.ts` gate (`setWorldInputEnabled`/
+    `isWorldInputEnabled`); `GameUI` flips it off while ANY overlay is open (Rest /
+    Shop / Quest / Inventory / Character sheet / Creation) and re-arms on unmount.
+    `TouchInput` handlers, `onWorldTap`, and `advanceAutoActions` all bail while it's
+    off; every modal already sits over a full-screen pointer-catching backdrop.
+  - **Respawn grace**: `respawnWithGrace()` opens a 450ms window so the tap that revives
+    you (or a stray tap on the death overlay) can't instantly re-issue a world command.
+  - Verified: full-repo typecheck 0 errors, `next build` green (`/` still prerenders as
+    the static title shell — no phaser/engine code in the server HTML); projectile-kill
+    reap path audited against `combatSystem.update()`; DROPS keys confirmed against real
+    spawnable flavors (imp/wolf).
 - [x] **Mobile camera hotfix — true player-centering + fresh New Game** — the
   Z-Fold playtest exposed the real root cause behind "the world renders in the
   bottom-right corner": M1's snap-follow wrote `camera.x/camera.y`, which are

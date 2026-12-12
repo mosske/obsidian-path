@@ -33,10 +33,15 @@ export const VENDOR_STOCK: readonly string[] = [
   "fur_cloak",
   "leather_vest",
   "iron_mail",
-  // Weapons.
-  "rusty_gladius",
-  "iron_sword",
-  "ember_brand",
+  // Weapons. (The old rusty_gladius / iron_sword / ember_brand keys were never
+  // defined in ITEMS — they rendered as nothing here — so they're gone; the
+  // starter melee weapons live in STARTING_GEAR instead.)
+  "pilgrims_mace",
+  // Ranged weapons (Milestone 4, §2h) — unlimited-ammo bows & staves.
+  "oak_longbow",
+  "moonlit_bow",
+  "ember_staff",
+  "stormcaller",
 ];
 
 /** Outcome of a purchase attempt (drives the modal's feedback line). */
