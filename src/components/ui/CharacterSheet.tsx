@@ -142,6 +142,23 @@ export function CharacterSheet({
   const appearance = view.appearance;
   const male = appearance?.sex === "male";
 
+  // Equipped templates for the paper-doll gear overlays (M5). Read from the
+  // polled inventory view so the doll re-bakes the moment a slot is cycled.
+  const weaponDef = equipView.equipped.weapon ? ITEMS[equipView.equipped.weapon] ?? null : null;
+  const armorDef = equipView.equipped.armor ? ITEMS[equipView.equipped.armor] ?? null : null;
+  const helmDef = equipView.equipped.helm ? ITEMS[equipView.equipped.helm] ?? null : null;
+
+  /**
+   * Cycle the equipped item in `slot` to the next owned template (M5 tap-to-cycle)
+   * and re-read the inventory view immediately so the doll + stat deltas update on
+   * the same tap (the 300ms poll would catch it otherwise).
+   */
+  function cycle(slot: ItemKind): void {
+    const inv = InventoryStore.getInstance();
+    inv.cycleSlot(slot);
+    setEquipView(inv.view);
+  }
+
   return (
     <div
       className={`relative flex flex-col overflow-hidden rounded-md border border-ash bg-pathstone/95 shadow-2xl backdrop-blur ${className ?? ""}`}
@@ -185,14 +202,26 @@ export function CharacterSheet({
           {/* Left column: armor / clothing / bag */}
           <div className="flex flex-col gap-1.5">
             {(["armor", "clothing", "bag"] as ItemKind[]).map((slot) => (
-              <SlotChip key={slot} slot={slot} equippedKey={equipView.equipped[slot]} />
+              <SlotChip
+                key={slot}
+                slot={slot}
+                equippedKey={equipView.equipped[slot]}
+                ownedCount={equipView.items.filter((i) => i.kind === slot).length}
+                onCycle={() => cycle(slot)}
+              />
             ))}
           </div>
 
-          {/* Center: the doll itself. */}
+          {/* Center: the doll itself (wearing its equipped gear, M5). */}
           <div className="flex flex-col items-center gap-1 px-1">
             {appearance ? (
-              <Doll appearance={appearance} size={84} />
+              <Doll
+                appearance={appearance}
+                size={84}
+                weapon={weaponDef}
+                armor={armorDef}
+                helm={helmDef}
+              />
             ) : (
               <div className="flex h-[118px] w-[84px] items-center justify-center rounded border border-dashed border-ash text-[10px] text-frost">
                 no form yet
@@ -206,7 +235,13 @@ export function CharacterSheet({
           {/* Right column: helm / weapon / pouch */}
           <div className="flex flex-col gap-1.5">
             {(["helm", "weapon", "pouch"] as ItemKind[]).map((slot) => (
-              <SlotChip key={slot} slot={slot} equippedKey={equipView.equipped[slot]} />
+              <SlotChip
+                key={slot}
+                slot={slot}
+                equippedKey={equipView.equipped[slot]}
+                ownedCount={equipView.items.filter((i) => i.kind === slot).length}
+                onCycle={() => cycle(slot)}
+              />
             ))}
           </div>
         </div>
@@ -459,17 +494,50 @@ function MenuButton({
   );
 }
 
-/** One equipment slot on the paper doll: icon-less chip with item + bonuses. */
-function SlotChip({ slot, equippedKey }: { slot: ItemKind; equippedKey: string | null }) {
+/**
+ * One equipment slot on the paper doll: item + bonuses, and (M5) **tap to cycle**
+ * through the owned templates for that slot. The owned-count badge appears only
+ * when there's more than one option, so a single-item slot reads as a plain
+ * display chip rather than a no-op button.
+ */
+function SlotChip({
+  slot,
+  equippedKey,
+  ownedCount,
+  onCycle,
+}: {
+  slot: ItemKind;
+  equippedKey: string | null;
+  /** How many owned templates can fill this slot. */
+  ownedCount: number;
+  /** Advance the slot to the next owned template (M5 tap-to-cycle). */
+  onCycle: () => void;
+}) {
   const item = equippedKey ? ITEMS[equippedKey] : undefined;
   const chips = item?.bonuses ? bonusChips(item.bonuses) : [];
+  const canCycle = ownedCount > 1;
   return (
-    <div
-      className={`min-h-[42px] rounded border px-1.5 py-1 ${
+    <button
+      type="button"
+      onClick={canCycle ? onCycle : undefined}
+      disabled={!canCycle}
+      title={canCycle ? `Tap to cycle — ${ownedCount} owned` : undefined}
+      className={`min-h-[42px] w-full rounded border px-1.5 py-1 text-left transition ${
         item ? "border-ash bg-obsidian/70" : "border-dashed border-ash/50 bg-obsidian/30"
+      } ${
+        canCycle
+          ? "cursor-pointer hover:border-ember/70 hover:bg-obsidian active:scale-[0.98]"
+          : "cursor-default"
       }`}
     >
-      <p className="font-mono text-[9px] uppercase tracking-widest text-frost">{slot}</p>
+      <p className="flex items-center justify-between gap-1 font-mono text-[9px] uppercase tracking-widest text-frost">
+        <span className="truncate">{slot}</span>
+        {canCycle && (
+          <span className="shrink-0 rounded bg-ember/25 px-1 font-semibold text-ember">
+            {ownedCount}
+          </span>
+        )}
+      </p>
       {item ? (
         <>
           <p className="truncate text-[11px] text-slate-100">{item.name}</p>
@@ -480,6 +548,6 @@ function SlotChip({ slot, equippedKey }: { slot: ItemKind; equippedKey: string |
       ) : (
         <p className="text-[10px] italic text-frost/70">empty</p>
       )}
-    </div>
+    </button>
   );
 }

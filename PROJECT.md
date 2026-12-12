@@ -300,7 +300,7 @@ checks, then the player re-tests on device.
   world input while it's off, and modals get a full-screen pointer-catching
   backdrop so taps can never reach NPCs or the world underneath.
 
-### Milestone 5 — Paper-doll gear cycling + equipped-gear visuals
+### Milestone 5 — Paper-doll gear cycling + equipped-gear visuals — ✅ IMPLEMENTED
 - **Draw equipped gear on the doll**: the Paper Doll sprite visibly renders the
   equipped weapon / armor / helm (and helm shape), re-baked from the live
   `Appearance` + equipped items.
@@ -432,6 +432,26 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **UPGRADE M5 — Paper-doll gear cycling + equipped-gear visuals (§2h)** — shipped:
+  - **Equipped-gear visuals** (`components/ui/Doll.tsx`): the CSS paper doll now
+    renders its equipped templates — a **helm** cap over the head (dome + brim +
+    nose guard), an **armor** plate + shoulder pads over the torso (replacing the
+    plain tunic), and the **weapon** held in the right hand. Weapon silhouette is
+    picked from the template (`weaponShape`): bow (C-stave + string) for bows,
+    staff (haft + glowing orb in the projectile color) for staves / other ranged,
+    mace (haft + flanged head), else sword (blade + crossguard + grip + pommel).
+    All shading derives from the item's `color` + CSS `brightness()` — the doll
+    re-bakes itself whenever the equipped items change. Creation-screen previews
+    simply omit the (optional) gear props, so nothing else changed.
+  - **Tap-to-cycle slots** (`components/ui/CharacterSheet.tsx`): each paper-doll
+    equipment slot is now a button — tapping it calls the new
+    `InventoryStore.cycleSlot(slot)` (M4-era helper: equips the next owned template
+    of that kind, wrapping; clears when none are owned) and re-reads the inventory
+    view on the same tap, so the doll, the stat deltas, and the polled InventoryPanel
+    all update immediately. A slot shows an owned-count badge only when it has >1
+    option, so single-item slots read as plain display chips (no no-op taps).
+  - Verified: full-repo typecheck 0 errors, `next build` green (`/` still prerenders
+    static, no engine code server-side); M5 strings confirmed in the client bundle.
 - [x] **OVERHAUL/UPGRADE M4 — Smart tap/swipe controls + targeted combat + modal
   input lock (§2h)** — shipped:
   - **4-way D-pad + swipe** (`entities/TouchInput.ts` fully rewritten): the virtual
