@@ -175,7 +175,7 @@ export function CharacterSheet({
         </button>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+      <div className="ui-scroll min-h-0 flex-1 overflow-y-auto px-3 py-2">
         {/* --- Paper doll + equipment slots --- */}
         <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-2">
           {/* Left column: armor / clothing / bag */}

@@ -1,30 +1,131 @@
-/** Biome definitions used by terrain / fog-of-war generation. */
+/**
+ * Biome definitions + solver for the naturalistic world (Milestone 1).
+ *
+ * The old world was three Veil-corrupted bands (obsidian / ember / frost) keyed
+ * off height alone. The overhaul keeps those three as **rare, unnatural pockets**
+ * (a lore bridge — the Veil still scars the map) but the world itself is now a
+ * natural palette of biomes solved from four noise fields: **height**,
+ * **moisture**, **temperature**, and the sparse **corruption** field.
+ *
+ * Each biome carries the ground palette the terrain renderer paints with plus the
+ * dominant prop (tree / cactus / reed / rock / wave / sparkle) it scatters.
+ */
+
+import {
+  sampleHeight,
+  sampleMoisture,
+  sampleTemperature,
+  sampleCorruption,
+} from "./noise";
+
+/** Prop shapes the terrain renderer can scatter across a biome's tiles. */
+export type PropKind =
+  | "none"
+  | "waves" // water: animated-looking crest dashes
+  | "pebbles" // beach: shells + small stones
+  | "tree" // forest / plains: oak + pine
+  | "cactus" // desert: saguaro silhouettes
+  | "sparkle" // snow: glinting frost points
+  | "rock" // mountain: boulders + scree
+  | "reeds"; // marsh: wetland grass clumps
+
 export interface BiomeDef {
   key: string;
   name: string;
+  /** Base ground fill (naturalistic, readable pixel palette). */
   color: string;
+  /** Secondary grain / detail color painted into each tile. */
+  detail: string;
+  /** Dominant prop scattered across the biome. */
+  prop: PropKind;
+  /** 0..1 chance a given tile in this biome carries its prop. */
+  propDensity: number;
+  /** True for the three Veil-corrupted pockets (drive zone-glow + status effects). */
+  veil?: boolean;
 }
 
 /**
- * Ordered biome table. Colors are muted, dark tones to match the obsidian mood;
- * they double as the palette the terrain renderer paints each tile with.
+ * Biome table. Colors are the palette the terrain renderer fills each tile with;
+ * `detail` tints the per-tile grain so ground never reads as a flat fill.
  */
 export const BIOMES: Record<string, BiomeDef> = {
-  obsidian: { key: "obsidian", name: "Obsidian Wastes", color: "#16161b" },
-  ember: { key: "ember", name: "Ember Hollow", color: "#2e1713" },
-  frost: { key: "frost", name: "Frostreach", color: "#20323f" },
+  // --- Natural world -------------------------------------------------------
+  water: { key: "water", name: "Water", color: "#1d5c73", detail: "#2d7d9a", prop: "waves", propDensity: 0.34 },
+  beach: { key: "beach", name: "Beach", color: "#d8b877", detail: "#c2a05e", prop: "pebbles", propDensity: 0.12 },
+  plains: { key: "plains", name: "Plains", color: "#79995a", detail: "#6a8a4c", prop: "tree", propDensity: 0.05 },
+  forest: { key: "forest", name: "Forest", color: "#4e7a43", detail: "#3e6636", prop: "tree", propDensity: 0.22 },
+  desert: { key: "desert", name: "Desert", color: "#d6b169", detail: "#c39c53", prop: "cactus", propDensity: 0.09 },
+  snow: { key: "snow", name: "Snowfield", color: "#dde7ee", detail: "#c8d9e6", prop: "sparkle", propDensity: 0.24 },
+  mountain: { key: "mountain", name: "Mountains", color: "#7c786c", detail: "#69665a", prop: "rock", propDensity: 0.18 },
+  marsh: { key: "marsh", name: "Marsh", color: "#5a6d45", detail: "#49593a", prop: "reeds", propDensity: 0.26 },
+  // --- Veil-corrupted pockets (rare, unnatural) ----------------------------
+  obsidian: { key: "obsidian", name: "Obsidian Wastes", color: "#16161b", detail: "#241f33", prop: "none", propDensity: 0, veil: true },
+  ember: { key: "ember", name: "Ember Hollow", color: "#2e1713", detail: "#47201a", prop: "none", propDensity: 0, veil: true },
+  frost: { key: "frost", name: "Frostreach", color: "#20323f", detail: "#2c4456", prop: "none", propDensity: 0, veil: true },
 };
 
 export function getBiome(key: string): BiomeDef | undefined {
   return BIOMES[key];
 }
 
+/** Corruption above this reads as Veil-touched ground. */
+const VEIL_THRESHOLD = 0.52;
+
 /**
- * Map a normalized height-noise value in [-1, 1] to a biome key.
- * The thresholds define the terrain bands; tune them to shape the world.
+ * Solve the biome for a world point from the four noise fields. Order matters:
+ * water and the shoreline band come first, then mountains, then the climate
+ * bands (snow / desert), then the wet-band split (marsh / forest / plains).
+ *
+ * Exposed as a pure function of the four samples so it can be tested in
+ * isolation; `biomeAt` is the world-coordinate convenience wrapper.
  */
-export function heightToBiome(value: number): keyof typeof BIOMES {
-  if (value < -0.35) return "frost"; // cold highlands
-  if (value > 0.45) return "ember"; // hot deep hollows
-  return "obsidian"; // mid obsidian wastes
+export function biomeFor(
+  height: number,
+  moisture: number,
+  temp: number,
+  corruption: number,
+): string {
+  // Rare Veil pockets: corrupted ground overrides the natural biome entirely.
+  if (corruption > VEIL_THRESHOLD) {
+    if (height > 0.25) return "ember";
+    if (height < -0.25) return "frost";
+    return "obsidian";
+  }
+  // Water + shoreline first.
+  if (height < -0.4) return "water";
+  if (height < -0.32) return temp < -0.4 ? "snow" : "beach";
+  // High ground is rocky mountain.
+  if (height > 0.6) return "mountain";
+  // Climate bands.
+  if (temp < -0.45) return "snow";
+  if (temp > 0.42 && moisture < -0.1) return "desert";
+  // Wet-band split: low + very wet = marsh, wet = forest, drier = plains.
+  if (moisture > 0.35 && height < 0.08) return "marsh";
+  if (moisture > 0.18) return "forest";
+  return "plains";
+}
+
+/**
+ * World-coordinate biome lookup: samples all four noise fields at (x, z) and
+ * resolves the biome key. This is the single entry point the terrain renderer,
+ * the combat spawn table, and the status-effect system all share.
+ */
+export function biomeAt(x: number, z: number): string {
+  return biomeFor(
+    sampleHeight(x, z),
+    sampleMoisture(x, z),
+    sampleTemperature(x, z),
+    sampleCorruption(x, z),
+  );
+}
+
+/**
+ * Legacy shim: the old world keyed everything off height alone. Kept so any
+ * straggler caller keeps working during the transition, but new code should use
+ * `biomeAt(x, z)`, which folds in moisture / temperature / corruption.
+ */
+export function heightToBiome(value: number): string {
+  if (value < -0.35) return "frost";
+  if (value > 0.45) return "ember";
+  return "obsidian";
 }

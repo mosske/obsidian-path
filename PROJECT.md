@@ -8,7 +8,7 @@ design, or progress changes so future sessions pick up exactly where we left off
 - **Genre:** Top-down retro procedural roguelite (dark, atmospheric descent/exploration)
 - **Platform:** Web — Progressive Web App (PWA), runs in any modern browser
 - **Engine/Framework:** Phaser 3.80 for the game runtime; Next.js 15 (App Router) as the app shell + Tailwind CSS for HUD/overlays
-- **Status:** Pre-production — **pivot to turn-based mobile RPG loop** (see §2g, the active plan)
+- **Status:** Pre-production — **turn-based RPG overhaul** (§2g): M1 (viewport lock + pixel art + turn-based core) **shipped**; M2 (title screen + multi-slot save/load) next.
 
 ## 2. Design Pillars (LOCKED IN with player — 2025 revision)
 1. **Split aesthetic:** obsidian/black-glass is the FRAME — intro screens, menus, HUD chrome, and the Veil-corrupted zones. The WORLD itself is naturalistic and standard per biome (greens for plains/forest/jungle, sands for beach/desert, whites/light-greys/light-blue for snow, greys/browns + green grass for mountains, blues/greens for water, browns/greys + green plants for mud/marsh, tile/stone/wood pavements + brighter carpets/rugs for towns & indoors).
@@ -210,6 +210,17 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **OVERHAUL M1 — Turn-based RPG core, pixel art, viewport lock (§2g)** — shipped:
+  viewport lock (`100dvh` + `touch-action:none` globals); seeded deterministic noise →
+  11 naturalistic biomes (height+moisture+temperature+corruption solver; Veil biomes as
+  rare pockets); pixel-tile terrain with deterministic props (trees/rocks/cacti/reeds/
+  waves); 32×32 outlined pixel-art sprites (`assets/pixelArt.ts` helper, `enemySprites.ts`
+  8 flavors, `heroSprites.ts` appearance-driven poses); **turn-based core**
+  (`combat/turnDirector.ts`: player → resolve → one-action-per-enemy → player; aggro
+  radius so packs never dogpile; edge-triggered joystick flicks + WASD/Space/Shift/E);
+  camera snap-follow; HUD turn chip (Your Turn / Enemy Turn, transient phase filtered);
+  clean death fork (RESPAWN + MAIN MENU buttons → `obsidian-exit` → title placeholder).
+  Engine + full-repo typecheck 0 errors; `next build` green.
 - [x] Greenlight direction & tech stack (Next.js 15 + TS + Phaser 3.80 + Tailwind)
 - [x] Scaffold project: package.json, tsconfig, tailwind pipeline, PWA manifest
 - [x] App shell: layout.tsx + page.tsx (full-screen canvas container + placeholder dark HUD)

@@ -22,6 +22,11 @@ export interface HudSnapshot {
   hour: number;
   /** Current day phase ("dawn" | "day" | "dusk" | "night"). */
   phase: string;
+  /**
+   * Turn-loop state (overhaul M1): "player" = your move, "resolving" = your
+   * action is animating, "enemies" = the pack is acting, "dead" = run over.
+   */
+  turn: string;
 }
 
 interface RespawnResult {
@@ -68,6 +73,8 @@ export class GameManager {
     hour: 9,
     phase: "day",
   };
+  /** Turn-loop state, pushed here by the scene's TurnDirector for the HUD. */
+  private turn = "player";
 
   get isGameOver(): boolean {
     return !this.player.isAlive;
@@ -169,6 +176,18 @@ export class GameManager {
     this.clock = { day, hour, phase };
   }
 
+  /**
+   * The scene's TurnDirector pushes phase changes here for the HUD indicator.
+   * The transient "resolving" phase is filtered out (the player's action is
+   * mid-animation for ~150ms): the HUD keeps the previous label so the turn
+   * chip reads YOUR TURN -> ENEMY TURN without flickering every beat.
+   */
+  public setTurn(phase: string): void {
+    if (phase === "player" || phase === "enemies" || phase === "dead") {
+      this.turn = phase;
+    }
+  }
+
   /** Current HUD-relevant state as a plain object. */
   snapshot(): HudSnapshot {
     return {
@@ -180,6 +199,7 @@ export class GameManager {
       day: this.clock.day,
       hour: this.clock.hour,
       phase: this.clock.phase,
+      turn: this.turn,
     };
   }
 }

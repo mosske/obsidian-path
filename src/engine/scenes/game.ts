@@ -5,6 +5,7 @@ import { TouchInput } from "../entities/TouchInput";
 import { TerrainSystem } from "../systems/terrain";
 import { CombatSystem } from "../combat/combatSystem";
 import { EffectSystem } from "../combat/EffectSystem";
+import { TurnDirector, TURN_STEP_MS, TURN_ENEMY_BEAT_MS } from "../combat/turnDirector";
 import { getInstance, GameManager, HudSnapshot } from "../gameState/gameManager";
 import { EQUIP_SLOTS, InventoryStore } from "../gameState/inventory";
 import { CharacterStore } from "../gameState/character";
@@ -80,11 +81,19 @@ export class GameScene extends Phaser.Scene {
   private _lightWeaponKey: string | null = null;
   private player!: Player;
   private combat!: CombatSystem;
+  /** Turn-based core: one player action -> one enemy action each -> repeat. */
+  private director!: TurnDirector;
   private effects!: EffectSystem;
   private touch!: TouchInput;
   private gameManager!: GameManager;
   /** Death-beat overlay text (created in create()). */
   private deathText!: Phaser.GameObjects.Text;
+  /**
+   * Death-overlay action buttons (overhaul M1): explicit RESPAWN and MAIN MENU
+   * choices so the death beat is a clean fork, not a blind tap. Hidden while
+   * alive; the global pointerdown handler defers to them via hitTestPointer.
+   */
+  private deathButtons: { respawn: Phaser.GameObjects.Text; menu: Phaser.GameObjects.Text } | null = null;
   /** Chiptune SFX manager — enabled on the first user gesture, then stays on. */
   private readonly audio = new AudioManager();
   /** Biome-harshness status effects (Frost/Ember tick damage) + Warden boss driver. */
@@ -194,7 +203,7 @@ export class GameScene extends Phaser.Scene {
     window.addEventListener("obsidian-rest", onRest);
     this.events.on("destroy", () => window.removeEventListener("obsidian-rest", onRest));
 
-    this.player = new Player(this, { x: 0, y: 0, speed: 160, effects: this.effects });
+    this.player = new Player(this, { x: 0, y: 0, effects: this.effects });
     await this.player.init({ x: size.w / 2, y: size.h / 2 });
     // The player is a world object: ambient light (and later equipment/torch
     // point lights) affect them. HUD chrome and overlays stay unlit.
@@ -225,6 +234,13 @@ export class GameScene extends Phaser.Scene {
     };
     this.combat.onDespawn = (enemy) => this.detachEnemyLights(enemy);
     await this.combat.spawnNearPlayer();
+
+    // Turn loop (overhaul M1): the director owns the phase machine — the
+    // player submits exactly one action per turn (step / attack / dodge /
+    // wait), every living enemy then takes exactly one action, and control
+    // returns. Phase changes feed the HUD turn indicator via the GameManager.
+    this.director = new TurnDirector();
+    this.director.onPhaseChange = (phase) => this.gameManager?.setTurn(phase);
 
     // Veil-corrupted zones glow: a broad, soft light pool tinted by the biome
     // the player stands in, tracking them as they walk. Re-tinted on every
@@ -284,13 +300,17 @@ export class GameScene extends Phaser.Scene {
     this.grantStartingGear();
     const unsubChar = char.onChange(() => {
       this.refreshCharacterVitality();
-      void this.player.setAppearance(char.currentAppearance);
+      // Appearance is null until the creation flow seals a choice; the player
+      // keeps its built-in default bake until then.
+      const look = char.currentAppearance;
+      if (look) this.player.setAppearance(look);
       // Creation can happen AFTER the scene boots (first-launch overlay), so
       // re-run the bootstrap here too. It is idempotent: items dedupe by key
       // and equipping only fills empty slots.
       this.grantStartingGear();
     });
-    void this.player.setAppearance(char.currentAppearance);
+    const initialLook = char.currentAppearance;
+    if (initialLook) this.player.setAppearance(initialLook);
     this.events.on("destroy", unsubChar);
 
     // Equip-aware visuals: feed the player a live reader of its weapon/armor so an
@@ -319,10 +339,13 @@ export class GameScene extends Phaser.Scene {
         },
       },
       {
-        move: (v) => this.player.setTouchDir(v),
-        // Play the swing/roll flourish only when the action actually resolves.
-        attack: () => { if (this.player.attack()) this.audio.onSfx("attack"); },
-        dodge: () => { if (this.player.dodge()) this.audio.onSfx("dodge"); },
+        // Turn-based: the joystick fires ONE edge-triggered step per flick
+        // (dominant axis), never a held-down stream of moves.
+        move: (v) => {
+          if (v) this.submitStep(Math.sign(v.x), Math.sign(v.y));
+        },
+        attack: () => this.submitAttack(),
+        dodge: () => this.submitDodge(),
         // Opening the panel is a React UI concern, so signal it via a decoupled
         // event; page.tsx listens and flips its local open-state. Saving still
         // works from the panel's Save button (engine-owned).
@@ -330,6 +353,27 @@ export class GameScene extends Phaser.Scene {
       }
     );
     this.touch.bind(this); // attach pointer listeners to THIS scene
+
+    // Keyboard intents (desktop): WASD/arrows step, Space/J attack,
+    // Shift/K dodge, E wait. Every handler funnels through the same
+    // submit* methods the touch buttons use, so both inputs share the exact
+    // turn rules (and the director silently drops actions mid-resolution).
+    const kb = this.input.keyboard;
+    if (kb) {
+      kb.on("keydown-W", () => this.submitStep(0, -1));
+      kb.on("keydown-S", () => this.submitStep(0, 1));
+      kb.on("keydown-A", () => this.submitStep(-1, 0));
+      kb.on("keydown-D", () => this.submitStep(1, 0));
+      kb.on("keydown-UP", () => this.submitStep(0, -1));
+      kb.on("keydown-DOWN", () => this.submitStep(0, 1));
+      kb.on("keydown-LEFT", () => this.submitStep(-1, 0));
+      kb.on("keydown-RIGHT", () => this.submitStep(1, 0));
+      kb.on("keydown-SPACE", () => this.submitAttack());
+      kb.on("keydown-J", () => this.submitAttack());
+      kb.on("keydown-SHIFT", () => this.submitDodge());
+      kb.on("keydown-K", () => this.submitDodge());
+      kb.on("keydown-E", () => this.submitWait());
+    }
 
     // The scene owns respawn positioning (it knows the viewport); everything
     // else — persistence, descend-deeper, pack re-spawn — lives in GameManager.
@@ -349,11 +393,23 @@ export class GameScene extends Phaser.Scene {
     // Pass the run's inventory reader so recordDeath() can snapshot the build.
     this.gameManager.bind(this.player, this.combat, onRespawn, InventoryStore.getInstance());
 
-    // Restart the run on a tap/click — but ONLY while the death beat is up.
-    // (Previously every click anywhere called respawn(), which silently
-    // restored vitality mid-run; touch controls also tap the screen constantly.)
-    this.input.on("pointerdown", () => {
-      if (this.gameManager.isGameOver) void this.gameManager.respawn();
+    // Death beat: the overlay offers explicit RESPAWN / MAIN MENU buttons
+    // (created just below). A tap anywhere ELSE on the death screen still
+    // restarts the run as a convenience. Desktop players can also click to
+    // swing while alive — but ONLY non-touch pointers (touch taps belong to
+    // the joystick/buttons, which ignore mouse anyway).
+    this.input.on("pointerdown", (pointer: Phaser.Input.Pointer) => {
+      if (this.gameManager.isGameOver) {
+        // Defer to the death-overlay buttons when the tap lands on one —
+        // otherwise their own handlers fire and we'd double-act.
+        const hits = this.input.hitTestPointer(pointer);
+        const onDeathButton = this.deathButtons
+          ? hits.some((o) => o === this.deathButtons?.respawn || o === this.deathButtons?.menu)
+          : false;
+        if (!onDeathButton) void this.gameManager.respawn();
+      } else if (!pointer.wasTouch) {
+        this.submitAttack();
+      }
     });
 
     // Death beat overlay: shown while the player is dead, hidden once respawned.
@@ -366,6 +422,32 @@ export class GameScene extends Phaser.Scene {
       align: "center",
     }).setOrigin(0.5).setDepth(20).setScrollFactor(0);
 
+    // Death-overlay action buttons (overhaul M1): a clean RESPAWN / MAIN MENU
+    // fork. Both are screen-space, hidden while alive, and repositioned in
+    // update() beneath the "YOU DIED" banner. RESPAWN restarts the run;
+    // MAIN MENU dispatches `obsidian-exit` so page.tsx tears the game down and
+    // shows the title screen.
+    const btnStyle = {
+      fontFamily: "monospace",
+      fontSize: "15px",
+      color: "#e7d9c7",
+      backgroundColor: "#141418",
+      padding: { x: 14, y: 9 },
+    };
+    const respawnBtn = this.add.text(0, 0, "RESPAWN", btnStyle)
+      .setOrigin(0.5).setDepth(21).setScrollFactor(0)
+      .setInteractive({ useHandCursor: true })
+      .setVisible(false);
+    const menuBtn = this.add.text(0, 0, "MAIN MENU", btnStyle)
+      .setOrigin(0.5).setDepth(21).setScrollFactor(0)
+      .setInteractive({ useHandCursor: true })
+      .setVisible(false);
+    respawnBtn.on("pointerdown", () => { void this.gameManager.respawn(); });
+    menuBtn.on("pointerdown", () => {
+      window.dispatchEvent(new CustomEvent("obsidian-exit"));
+    });
+    this.deathButtons = { respawn: respawnBtn, menu: menuBtn };
+
     // Tear down the feedback system when this scene is destroyed.
     this.events.on("destroy", () => this.effects.destroy());
   }
@@ -373,17 +455,29 @@ export class GameScene extends Phaser.Scene {
   update(_time: number, delta: number): void {
     // Defensive guard: if create() ever aborts early (missing subsystems),
     // update() must stay a no-op instead of throwing every frame.
-    if (!this.player || !this.combat || !this.terrain || !this.gameManager) return;
+    if (!this.player || !this.combat || !this.terrain || !this.gameManager || !this.director) return;
 
-    // Move the player first — enemies resolve their chase direction from the
-    // player's live position each frame, so it must advance before combat runs.
-    // Skipped during a hit-stop window (see isFrozen) so impacts read as weight:
-    // movement and strikes freeze for 45–100ms while shake/flash still decay.
+    // The turn loop ticks every frame, even during hit-stop windows: its
+    // queued beats keep their deadlines so a struck player still sees the
+    // enemy phase resolve on schedule (the 40ms freeze only stalls sprite
+    // sync below, which is exactly the classic impact-weight read).
+    this.director.update(delta);
+
+    // Death / revival phase sync: the run ends into a frozen "dead" phase
+    // (no queued actions fire), and a respawn — the GameManager revives the
+    // player — snaps the loop back to the player's turn.
+    if (!this.player.isAlive && this.director.getPhase() !== "dead") {
+      this.director.setPhase("dead");
+      this.director.clearQueue();
+    } else if (this.player.isAlive && this.director.getPhase() === "dead") {
+      this.director.reset();
+    }
+
+    // Entity sync + combat maintenance. Skipped during a hit-stop window
+    // (see isFrozen) so impacts read as weight: sprites freeze for 45–100ms
+    // while shake/flash still decay. The GameManager is the SOLE combat
+    // updater (enemy sprite sync, reap, loot, XP, death transition).
     if (!this.effects.isFrozen()) {
-      // The player advances first; the GameManager then drives the combat loop
-      // (it owns enemy chase/strike/reap/loot and the death transition). It is
-      // the SOLE combat updater — calling combat.update() here as well used to
-      // run the whole enemy simulation twice per frame (double-speed monsters).
       this.player.update(delta / 1000);
       this.gameManager.update(delta / 1000);
 
@@ -451,12 +545,14 @@ export class GameScene extends Phaser.Scene {
     // the raycaster is inspectable now and provably correct when towns arrive.
     if (this._debugOcclusion) this.drawOcclusionDebug();
 
-    // Smooth camera follow toward the sprite's world position (top-down view),
-    // nudged by screen shake so impacts read as physical feedback.
+    // Camera SNAP-follow (overhaul M1): the viewport is hard-centered on the
+    // player every frame — no drift, no lag, the world fills the screen and
+    // the character never slides around. Integer-rounded to keep the pixel
+    // art crisp, plus the shake offsets so impacts still read as feedback.
     const cam = this.cameras.main as unknown as { x: number; y: number };
     const p = this.player.worldPos;
-    cam.x += (p.x + this.effects.shakeX - cam.x) * 0.1;
-    cam.y += (p.y + this.effects.shakeY - cam.y) * 0.1;
+    cam.x = Math.round(p.x + this.effects.shakeX);
+    cam.y = Math.round(p.y + this.effects.shakeY);
 
     // Re-check each harsh biome's Warden threshold every frame; a deeper descent inside
     // a Frost/Ember band awakens its guarding boss exactly once (via setOnAwaken).
@@ -484,12 +580,126 @@ export class GameScene extends Phaser.Scene {
 
     // Toggle the death overlay: refresh its floor readout and show while dead,
     // hide once respawned. Screen-space text, so re-center it on the viewport.
+    // The RESPAWN / MAIN MENU buttons sit just beneath the banner and share the
+    // same visibility gate.
     if (this.deathText) {
       const vp = this.viewportSize();
+      const dead = this.gameManager.isGameOver;
       this.deathText.setPosition(vp.w / 2, vp.h * 0.42);
       this.deathText.setText("YOU DIED\nFloor " + this.gameManager.floor);
-      this.deathText.setAlpha(this.gameManager.isGameOver ? 1 : 0);
+      this.deathText.setAlpha(dead ? 1 : 0);
+      if (this.deathButtons) {
+        const by = vp.h * 0.42 + 74;
+        this.deathButtons.respawn
+          .setPosition(vp.w / 2 - 72, by)
+          .setVisible(dead)
+          .setAlpha(dead ? 1 : 0);
+        this.deathButtons.menu
+          .setPosition(vp.w / 2 + 72, by)
+          .setVisible(dead)
+          .setAlpha(dead ? 1 : 0);
+      }
     }
+  }
+
+  // --- Turn-based actions (overhaul M1, §2g) -----------------------------------
+  //
+  // Every input path (touch joystick flick, on-screen buttons, keyboard,
+  // desktop click) funnels through these submit* methods. Each one is a
+  // no-op unless the director says it's the player's turn, so mashing never
+  // queues extra moves; the resolution ends with the enemy phase.
+
+  /** One tile-step in a cardinal direction (grid-snapped by the player). */
+  private submitStep(dx: number, dy: number): void {
+    if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
+    if (dx === 0 && dy === 0) return;
+    this.director.setPhase("resolving");
+    this.player.stepTowards(dx, dy, TURN_STEP_MS, () => {
+      this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
+    });
+  }
+
+  /**
+   * Melee swing in the facing direction. QoL: if a foe stands within reach,
+   * the hero auto-turns to face the nearest one before swinging, so thumbs
+   * and keyboards both land hits without pixel-hunting.
+   */
+  private submitAttack(): void {
+    if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
+    const target = this.nearestEnemyInReach();
+    if (target) {
+      this.player.faceDirection(target.x - this.player.x, target.y - this.player.y);
+    }
+    this.director.setPhase("resolving");
+    this.player.playAttack(() => {
+      // Damage lands at the foes' current positions; the CombatSystem's next
+      // maintenance frame reaps the dead (loot, XP, death burst, despawn).
+      this.player.resolveMeleeHits(this.combat.aliveEnemies());
+      if (this.audio.enabled) this.audio.onSfx("attack");
+      this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
+    });
+  }
+
+  /** Dodge: hop one tile and go invulnerable through the whole enemy phase. */
+  private submitDodge(): void {
+    if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
+    this.director.setPhase("resolving");
+    this.player.dodgeHop(TURN_STEP_MS, () => {
+      this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
+    });
+  }
+
+  /** Wait in place: forfeit the swing, hand the initiative straight over. */
+  private submitWait(): void {
+    if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
+    this.director.setPhase("resolving");
+    this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
+  }
+
+  /**
+   * The enemy phase: every living foe takes EXACTLY ONE action, one beat
+   * after another (step / flee / strike — decided by CombatSystem.actEnemy).
+   * The list is captured at phase start, so an enemy killed mid-phase simply
+   * skips its action. Death anywhere in the phase freezes the loop.
+   */
+  private enemyPhase(): void {
+    if (!this.player.isAlive) {
+      this.director.setPhase("dead");
+      this.director.clearQueue();
+      return;
+    }
+    this.director.setPhase("enemies");
+    const list = this.combat.aliveEnemies();
+    let index = 0;
+    const next = (): void => {
+      if (!this.player.isAlive) {
+        this.director.setPhase("dead");
+        this.director.clearQueue();
+        return;
+      }
+      if (index >= list.length) {
+        this.director.setPhase("player");
+        return;
+      }
+      const enemy = list[index++];
+      this.combat.actEnemy(enemy, () => this.director.schedule(TURN_ENEMY_BEAT_MS, next));
+    };
+    next();
+  }
+
+  /** The nearest living foe within melee reach (auto-face target), or null. */
+  private nearestEnemyInReach(): Enemy | null {
+    let best: Enemy | null = null;
+    let bestDist = Infinity;
+    for (const e of this.combat.aliveEnemies()) {
+      const d = Math.hypot(e.x - this.player.x, e.y - this.player.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = e;
+      }
+    }
+    // 144px comfortably covers the turn grid (orthogonal 64 / diagonal 90).
+    return bestDist <= 144 ? best : null;
   }
 
   // --- Dynamic point lights (Lighting Phase B) --------------------------------

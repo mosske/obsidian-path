@@ -84,7 +84,7 @@ export function CharacterCreation({ className }: { className?: string }) {
         </p>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+      <div className="ui-scroll min-h-0 flex-1 overflow-y-auto px-3 py-2">
         {/* --- Sex: a choice only when none exists yet; otherwise locked --- */}
         <section className="mb-3">
           <h3 className="mb-1 flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-widest text-frost">

@@ -2,19 +2,34 @@
 @tailwind components;
 @tailwind utilities;
 
+/* --- Viewport lock (turn-based RPG overhaul, M1) ---------------------------
+   The game is a fixed, full-screen playfield: no page scroll, no rubber-band,
+   no double-tap zoom, no pull-to-refresh. Every pixel of motion belongs to the
+   Phaser camera, so touch input lands exactly where the HUD/canvas draw it. */
 html,
 body {
   padding: 0;
   margin: 0;
-  height: 100%;
   width: 100%;
+  /* dvh tracks the *dynamic* viewport (mobile URL bar collapsing), so the
+     playfield never leaves a gap or overflows into a scrollbar. */
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
+  position: fixed;
+  inset: 0;
 }
 
 body {
   background: #0a0a0c;
   color: #e8e6e3;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /* Block browser gestures over the whole play surface; scrollable UI panels
+     opt back in with .ui-scroll below. */
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 #root {
@@ -29,6 +44,14 @@ body {
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
+}
+
+/* Scrollable UI escape hatch: modal sheets (character sheet, character
+   creation) live inside the locked viewport but must still scroll on touch.
+   `pan-y` re-enables vertical panning for just these containers. */
+.ui-scroll {
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* Fluid, viewport-relative sizing for HUD text/icons so nothing clips on any

@@ -1,5 +1,7 @@
 import * as Phaser from "phaser";
 import { Player } from "../entities/player";
+import { bakeEnemyTexture } from "../assets/enemySprites";
+import { TILE } from "../systems/terrain";
 
 /** A single enemy type, chosen per biome by the CombatSystem. */
 export interface EnemyType {
@@ -7,26 +9,32 @@ export interface EnemyType {
   key: string;
   /** Human-readable name shown in death/game-over text. */
   name: string;
-  /** Movement speed in px/sec. */
+  /**
+   * Base movement speed in px/sec — VESTIGIAL in the turn-based loop (every
+   * enemy moves exactly one tile per enemy turn), kept for data continuity and
+   * future charge/lunge flavour.
+   */
   speed: number;
   /** Vitality points before the enemy is destroyed. */
   maxVitality: number;
   /** Base XP awarded on kill (scaled up by the CombatSystem's depth band). */
   xp: number;
-  /** Contact damage dealt to the player per attack tick. */
+  /** Damage dealt to the player when this foe strikes on its turn. */
   damage: number;
-  /** Contact radius (px) around the enemy center when it strikes. */
+  /** Contact radius (px) — legacy real-time field; the TurnDirector uses its
+   *  own adjacency constant, but the value stays as data continuity. */
   hitRadius: number;
-  /** Seconds between successful contact attacks on a living target. */
+  /** Seconds between attacks — VESTIGIAL in the turn loop (one action/turn). */
   attackInterval: number;
-  /** Two-tone palette for the procedural placeholder sprite. */
+  /** Two-tone palette feeding the pixel-art sprite bake. */
   palette: { body: number; accent: number };
   /**
-   * Behavior flavor. "aggressive" monsters always pursue and strike; "hunting"
-   * animals flee until the player closes within `provokeRadius`, then charge.
+   * Behavior flavor. "aggressive" monsters always close to melee range; "hunting"
+   * animals flee the player's turn until provoked (player within provokeRadius),
+   * then turn aggressive.
    */
   behavior: "aggressive" | "hunting";
-  /** px radius around the target that provokes a hunting enemy to attack. */
+  /** px radius that provokes a hunting enemy to fight instead of flee. */
   provokeRadius: number;
   /**
    * Glowing-eye point light (Lighting Phase B). When present, the owning
@@ -37,11 +45,25 @@ export interface EnemyType {
 }
 
 /**
- * Enemy type table keyed by biome key (obsidian/ember/frost). The CombatSystem
- * samples the current terrain biome and picks one of these to spawn, so enemy
- * flavor tracks where the player stands on the map.
+ * Enemy type table. Natural-world beasts (rat/boar/wolf) roam the natural
+ * biomes; the Veil-corrupted flavors (wraith/imp/frostWight/brute/cultist)
+ * belong to the three unnatural pockets. The CombatSystem maps biome key ->
+ * flavor pool (see BIOME_POOL).
  */
 export const ENEMY_TYPES: Record<string, EnemyType> = {
+  rat: {
+    key: "rat",
+    name: "Giant Rat",
+    speed: 130,
+    maxVitality: 2,
+    xp: 2,
+    damage: 1,
+    hitRadius: 22,
+    attackInterval: 0.6,
+    behavior: "hunting", // skittish until cornered
+    provokeRadius: 56,
+    palette: { body: 0x6e5b4a, accent: 0xe39a9a },
+  },
   wraith: {
     key: "wraith",
     name: "Wraith",
@@ -89,8 +111,8 @@ export const ENEMY_TYPES: Record<string, EnemyType> = {
     key: "boar",
     name: "Wild Boar",
     speed: 150, // charges hard once provoked
-    maxVitality: 2,
-    xp: 3,
+    maxVitality: 3,
+    xp: 4,
     damage: 1,
     hitRadius: 24,
     attackInterval: 0.7,
@@ -145,12 +167,16 @@ interface EnemyOptions {
 }
 
 /**
- * Enemy entity controller.
+ * Enemy entity controller (turn-based — overhaul M1, §2g).
  *
- * Decoupled from the scene like Player: it owns a procedural placeholder sprite
- * and simple chase AI (move toward the player, separate from neighbors, strike on
- * contact with an attack cooldown). Vitality is tracked here so death is local to
- * the enemy; the owning CombatSystem removes destroyed instances.
+ * Owns a distinct upright 32×32 pixel-art sprite (baked per flavor from the
+ * EnemyType palette via enemySprites.ts), vitality, and the turn actions the
+ * scene's TurnDirector grants it: one step toward (or away from) the player,
+ * or one strike when adjacent. There is NO real-time chase AI anymore — the
+ * world only moves when a turn resolves, which is what kills the dogpiles.
+ *
+ * Vitality is tracked here so death is local to the enemy; the owning
+ * CombatSystem reaps destroyed instances (loot, XP, despawn hooks).
  */
 /** Monotonic instance counter — stable ids key lighting attach/detach. */
 let nextEnemyId = 1;
@@ -160,66 +186,98 @@ export class Enemy {
   public readonly id: number = nextEnemyId++;
 
   private readonly type: EnemyType;
-  private readonly minSeparation = 28; // px, keeps a pack from collapsing
 
   /** Owning scene — set in the constructor. */
-  private scene!: Phaser.Scene;
+  private readonly scene: Phaser.Scene;
 
-  /** The player this enemy chases and strikes (assigned by CombatSystem). */
-  private target!: Player;
+  /** The player this enemy acts against (assigned by CombatSystem). */
+  private target?: Player;
 
   /** World-space position the sprite is placed at. */
   public x = 0;
   public y = 0;
 
+  /** Maximum vitality this foe spawned with (depth scaling applied by CombatSystem). */
+  public maxVitality: number;
   /** Remaining vitality points (<=0 means destroyed). */
-  public vitality = 1;
-
-  /** Seconds since the last successful contact attack. */
-  private attackCooldown = 0;
-
-  /** Per-instance aggression multiplier for deeper floors (set by CombatSystem). >1 shortens the strike cooldown and tightens pack separation, so deeper floors read as harsher. Defaults to neutral (1x). */
-  private aggression = 1;
-
-  /** Floor-band aggression base (set by CombatSystem) — before night bias. */
-  private bandAggression = 1;
+  public vitality: number;
 
   /**
-   * Night/hunt bias (Phase D schedule hook, set by CombatSystem from the sky
-   * clock's phase). >1 at night: monsters strike faster and hold tighter pack
-   * spacing, so darkness genuinely changes how fights feel.
+   * Strike lunge offset, tweened during a strike beat and added on top of the
+   * entity position by update() — the sprite leans into the blow without the
+   * turn logic ever touching world coordinates.
    */
-  private nightFactor = 1;
+  private lunge = { x: 0, y: 0 };
 
-  /** Per-instance movement multiplier for deeper floors (set by CombatSystem). */
-  public speedScale = 1;
+  /** True while a step tween is in flight (the director won't queue a second). */
+  public isStepping = false;
 
-  /** Character sprite, created once init() resolves (definite after init). */
-  private sprite!: Phaser.GameObjects.Sprite;
+  /** Character sprite, created once init() resolves. */
+  private sprite: Phaser.GameObjects.Sprite | null = null;
 
-  /** Sibling enemies in this pack — used for separation so packs don't stack. */
+  /** Sibling enemies in this pack (kept for API continuity; separation is
+   *  no longer needed — turn steps are grid-snapped and spawns spread out). */
   private pack: Enemy[] = [];
 
-  /** Damage callback wired at spawn time by the CombatSystem. */
+  /** Damage callback wired at spawn time by the CombatSystem (fires on strike). */
   private attackCallback?: () => void;
 
   constructor(scene: Phaser.Scene, type: EnemyType) {
     this.scene = scene;
     this.type = type;
+    this.maxVitality = type.maxVitality;
     this.vitality = type.maxVitality;
   }
 
-  /** Assign the player this enemy chases (set by CombatSystem after spawn). */
+  /** True while this foe still has vitality left. */
+  public get isAlive(): boolean {
+    return this.vitality > 0;
+  }
+
+  /**
+   * True once a hunting flavor has been wounded (or cornered) — it stops
+   * fleeing and turns aggressive for the rest of the encounter. The
+   * CombatSystem's turn-action logic reads this to decide flee vs. charge.
+   */
+  public get provoked(): boolean {
+    return this.provokedFlag;
+  }
+  private provokedFlag = false;
+
+  /**
+   * Apply damage from the player's swing. Clamps at zero and pulses the sprite
+   * white for a beat so hits read; the CombatSystem reaps the corpse afterwards.
+   */
+  public takeDamage(amount: number): void {
+    if (!this.isAlive) return;
+    this.vitality = Math.max(0, this.vitality - amount);
+    // Any wound turns a skittish hunter into an aggressor (no more fleeing).
+    if (this.type.behavior === "hunting") this.provokedFlag = true;
+    const s = this.sprite;
+    if (s && s.active) {
+      s.setAlpha(0.35);
+      this.scene.tweens.add({
+        targets: s,
+        alpha: 1,
+        duration: 220,
+        onComplete: () => {
+          if (s.active) s.setAlpha(1);
+        },
+      });
+    }
+  }
+
+  /** Assign the player this enemy acts against (set by CombatSystem after spawn). */
   public setTarget(target: Player): void {
     this.target = target;
   }
 
-  /** Register sibling enemies in this pack (called once at spawn time). */
+  /** Register sibling enemies in this pack (API continuity; no longer used). */
   public setPack(pack: Enemy[]): void {
     this.pack = pack;
   }
 
-  /** Wire the damage callback (called once at spawn time by CombatSystem). */
+  /** Wire the strike callback (called once at spawn time by CombatSystem). */
   public setOnStrike(cb: () => void): void {
     this.attackCallback = cb;
   }
@@ -229,9 +287,19 @@ export class Enemy {
     return this.type.palette.accent;
   }
 
-  /** Flavor key used for loot tables / flavor lookups (e.g. "wraith", "brute"). */
+  /** Flavor key used for loot tables / flavor lookups (e.g. "wraith", "rat"). */
   public getFlavorKey(): string {
     return this.type.key;
+  }
+
+  /** Behavior flavor (hunting animals flee until provoked — the director reads this). */
+  public get behavior(): EnemyType["behavior"] {
+    return this.type.behavior;
+  }
+
+  /** Provoke radius for hunting flavors (the director checks player distance). */
+  public get provokeRadius(): number {
+    return this.type.provokeRadius;
   }
 
   /**
@@ -252,114 +320,142 @@ export class Enemy {
     return this.sprite ?? null;
   }
 
-  /** Binds the keyboard once and bakes an asset-free sprite texture. */
+  /** Bakes the flavor's pixel-art texture and creates the sprite at (x, y). */
   async init(opts: EnemyOptions = {}): Promise<void> {
-    const kb = this.scene.input.keyboard;
-    if (kb) {
-      // Enemies share no input, but binding is harmless and future-proof.
-      for (const code of ["KeyW", "KeyS", "KeyA", "KeyD"]) {
-        const kc = Phaser.Input.Keyboard.KeyCodes[code as keyof typeof Phaser.Input.Keyboard.KeyCodes];
-        if (kc !== undefined) kb.addKey(kc);
-      }
-    }
-
-    // Procedural placeholder sprite baked once into a generated texture.
-    const g = this.scene.make.graphics({ x: 0, y: 0 }, false);
-    this.drawSprite(g);
-    await g.generateTexture(this.type.key, 28, 28);
+    // Distinct upright pixel-art silhouette per flavor (pixelArt.ts outline
+    // pass). generateTexture redraws existing keys, so re-baking is safe.
+    bakeEnemyTexture(this.scene, this.type.key, this.type.palette);
 
     this.x = opts.x ?? 480;
     this.y = opts.y ?? 240;
-    // Tint to the palette accent so the sprite matches its death-burst color.
-    this.sprite = this.scene.add.sprite(this.x, this.y, this.type.key)
+    // 32px texture at 1.5x = 48px on a 64px tile: chunky and readable, with a
+    // visible gutter between neighbours (matches the hero's scale).
+    this.sprite = this.scene.add
+      .sprite(this.x, this.y, this.type.key)
       .setOrigin(0.5, 0.5)
-      .setDepth(5) // below the player (depth 10) so characters read on top
-      .setTint(this.type.palette.accent);
+      .setScale(1.5)
+      .setDepth(5); // below the player (depth 10) so characters read on top
+    // Face the player at spawn so the silhouette reads "aware" immediately.
+    this.updateFacing();
   }
 
-  /** Draw a small hostile sprite: dark body with an accent rim and eyes. */
-  private drawSprite(g: Phaser.GameObjects.Graphics): void {
-    const s = 28;
-    g.fillStyle(this.type.palette.body);
-    g.fillRect(0, 0, s, s);
-    g.lineStyle(1.5, this.type.palette.accent, 1);
-    g.strokeRect(1, 1, s - 2, s - 2);
-    // Two eyes so the sprite reads as a creature facing its travel direction.
-    g.fillStyle(this.type.palette.accent);
-    g.fillRect(s * 0.28, s * 0.34, s * 0.16, s * 0.16);
-    g.fillRect(s * 0.56, s * 0.34, s * 0.16, s * 0.16);
+  /** Horizontal facing = flip, never rotation (Tibia-style upright sprites). */
+  private updateFacing(): void {
+    const t = this.target;
+    const s = this.sprite;
+    if (!t || !s) return;
+    if (t.x !== this.x) s.setFlipX(t.x < this.x);
   }
 
   /**
-   * Resolve the desired unit direction: aggressive monsters always pursue, while
-   * hunting animals flee until the player closes within `provokeRadius`, then
-   * charge. Returns zero when there is no target or nothing to do.
+   * Per-frame update: syncs the sprite to the entity position (plus the active
+   * strike lunge) and keeps facing current. Turn actions come from the scene's
+   * TurnDirector — this entity never moves or attacks on its own anymore.
    */
-  private resolveDirection(): Phaser.Math.Vector2 {
-    const t = this.target;
-    if (!t) return new Phaser.Math.Vector2(0, 0);
-    const dir = new Phaser.Math.Vector2(t.x - this.x, t.y - this.y);
-    const dist = dir.length();
-    if (dist === 0) return new Phaser.Math.Vector2(0, 0);
-
-    // Hunting animals run away until provoked; everyone else closes the gap.
-    if (this.type.behavior === "hunting" && dist > this.type.provokeRadius) {
-      return dir.normalize().negate();
-    }
-    return dir.normalize();
+  public update(_dt: number): void {
+    const s = this.sprite;
+    if (!s) return;
+    s.setPosition(
+      Math.round(this.x + this.lunge.x),
+      Math.round(this.y + this.lunge.y),
+    );
+    this.updateFacing();
   }
 
-  /** Advance the enemy by `dt` seconds given its current axis input. */
-  public update(dt: number): void {
-    // Deeper floors strike more often — scale the cooldown down toward zero so a
-    // band-6 brute lands hits far faster than a floor-0 wraith (aggression >= 1).
-    if (this.attackCooldown > 0) this.attackCooldown -= dt * Math.min(1, this.aggression);
+  // --- Turn actions (granted one per turn by the TurnDirector) ---------------
 
-    // Push away from nearby pack-mates so spawns don't stack on one tile. Packs
-    // tighten as aggression rises — a band-6 pack keeps its spacing tighter than
-    // a floor-0 one, reading as a more coordinated threat.
-    const dir = this.resolveDirection();
-    for (const other of this.pack) {
-      if (other === this) continue;
-      const dx = this.x - other.x;
-      const dy = this.y - other.y;
-      const distSq = dx * dx + dy * dy;
-      const minSq = this.minSeparation * this.minSeparation;
-      if (distSq < minSq && distSq > 0.0001) {
-        const d = Math.sqrt(distSq);
-        dir.x += (dx / d) * (this.minSeparation - d) * (0.5 + this.aggression * 0.25);
-        dir.y += (dy / d) * (this.minSeparation - d) * (0.5 + this.aggression * 0.25);
-      }
+  /**
+   * One turn-based step: move exactly one tile (64px) along the dominant axis
+   * toward (tx, ty), grid-snapped so foes always land on tile centres. Calls
+   * `onDone` when the step completes (the director uses it to pace the enemy
+   * phase). No-op (instant onDone) while a step is already in flight.
+   */
+  public stepToward(tx: number, ty: number, durationMs: number, onDone: () => void): void {
+    const dx = tx - this.x;
+    const dy = ty - this.y;
+    if (dx === 0 && dy === 0) {
+      onDone();
+      return;
     }
+    // Dominant axis only — clean 4-directional reads on the grid.
+    const sx = Math.abs(dx) >= Math.abs(dy) ? Math.sign(dx) : 0;
+    const sy = sx === 0 ? Math.sign(dy) : 0;
+    this.stepInDirection(sx, sy, durationMs, onDone);
+  }
 
-    const len = dir.length();
-    if (len > 0) {
-      dir.normalize();
-      const spd = this.type.speed * this.speedScale;
-      this.x += dir.x * spd * dt;
-      this.y += dir.y * spd * dt;
-      // Face the direction of travel so a creature sprite reads correctly.
-      this.sprite.setAngle(Math.atan2(dir.y, dir.x));
+  /** One tile AWAY from (tx, ty) — hunting flavors flee until provoked. */
+  public stepAwayFrom(tx: number, ty: number, durationMs: number, onDone: () => void): void {
+    const dx = this.x - tx;
+    const dy = this.y - ty;
+    if (dx === 0 && dy === 0) {
+      onDone();
+      return;
     }
+    const sx = Math.abs(dx) >= Math.abs(dy) ? Math.sign(dx) : 0;
+    const sy = sx === 0 ? Math.sign(dy) : 0;
+    this.stepInDirection(sx, sy, durationMs, onDone);
+  }
 
-    // Strike on contact with the target's hit radius — but never while the
-    // player is invulnerable (mid-swing or mid-dodge/roll). Skipping the whole
-    // block leaves the cooldown untouched, so enemies can re-attack right after
-    // you finish rolling instead of being locked out for a full interval.
+  /** Grid-snapped single-tile step in a cardinal direction. */
+  private stepInDirection(sx: number, sy: number, durationMs: number, onDone: () => void): void {
+    if (this.isStepping || !this.sprite) {
+      onDone();
+      return;
+    }
+    this.isStepping = true;
+    const nx = Math.round((this.x + sx * TILE) / TILE) * TILE;
+    const ny = Math.round((this.y + sy * TILE) / TILE) * TILE;
+    this.scene.tweens.add({
+      targets: this,
+      x: nx,
+      y: ny,
+      duration: durationMs,
+      ease: "Sine.easeInOut",
+      onComplete: () => {
+        this.isStepping = false;
+        onDone();
+      },
+    });
+  }
+
+  /**
+   * Play the strike beat: lunge a few pixels toward the target and back, then
+   * fire the wired attack callback (the director applies the damage at the
+   * right moment through CombatSystem.damagePlayer).
+   */
+  public playStrike(durationMs: number, onDone: () => void): void {
     const t = this.target;
-    if (t && this.attackCooldown <= 0 && !t.isInvulnerable) {
+    let lx = 0;
+    let ly = 0;
+    if (t) {
       const dx = t.x - this.x;
       const dy = t.y - this.y;
-      if (Math.hypot(dx, dy) <= this.type.hitRadius) {
-        this.attackCooldown = this.type.attackInterval;
-        this.onAttack();
-      }
+      const d = Math.hypot(dx, dy) || 1;
+      lx = (dx / d) * 12;
+      ly = (dy / d) * 12;
     }
+    this.lunge = { x: 0, y: 0 };
+    this.scene.tweens.add({
+      targets: this.lunge,
+      x: lx,
+      y: ly,
+      duration: Math.max(40, durationMs * 0.4),
+      yoyo: true,
+      ease: "Quad.easeOut",
+      onComplete: () => {
+        this.lunge = { x: 0, y: 0 };
+        onDone();
+      },
+    });
   }
 
   /** Called by the CombatSystem when the enemy is destroyed. */
   public destroy(): void {
-    this.sprite.destroy();
+    this.sprite?.destroy();
+    this.sprite = null;
+    this.target = undefined;
+    this.attackCallback = undefined;
+    this.pack = [];
   }
 
   /** World-space position the terrain system samples noise at. */
@@ -367,30 +463,25 @@ export class Enemy {
     return new Phaser.Math.Vector2(this.x, this.y);
   }
 
-  /** Called by update() when an enemy strikes; delegates damage to combat. */
-  private onAttack(): void {
+  /** Fires the strike callback (delegates damage to CombatSystem). */
+  public strike(): void {
     if (this.attackCallback) this.attackCallback();
   }
 
-  /** Scale this foe's movement speed for deeper floors (set by CombatSystem). */
-  public setSpeedScale(mult: number): void {
-    this.speedScale = Math.max(0, mult);
+  /** Depth-band speed scale — VESTIGIAL in the turn loop (kept for data). */
+  public setSpeedScale(_mult: number): void {
+    // Turn-based foes move one tile per turn regardless of speed; retained so
+    // CombatSystem's spawn wiring stays intact for future lunge/charge flavours.
   }
 
-  /** Set this foe's floor-band aggression base (set by CombatSystem). */
-  public setAggression(mult: number): void {
-    this.bandAggression = Math.max(0.5, mult); // clamp so a shallow floor never eases below neutral
-    this.recomputeAggression();
+  /** Floor-band aggression base — VESTIGIAL in the turn loop (kept for data). */
+  public setAggression(_mult: number): void {
+    // Damage scaling is applied by CombatSystem at strike time instead.
   }
 
-  /** Set this foe's night/hunt bias (Phase D: the sky clock drives it). */
-  public setNightFactor(mult: number): void {
-    this.nightFactor = Math.max(0.5, mult);
-    this.recomputeAggression();
-  }
-
-  /** Effective aggression = floor band × night bias, clamped at neutral. */
-  private recomputeAggression(): void {
-    this.aggression = Math.max(0.5, this.bandAggression * this.nightFactor);
+  /** Night/hunt bias — stored; CombatSystem folds it into strike damage. */
+  public setNightFactor(_mult: number): void {
+    // The scene's enemy-phase logic + CombatSystem.damagePlayer carry the
+    // night multiplier; nothing to recompute per enemy anymore.
   }
 }

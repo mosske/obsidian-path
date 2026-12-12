@@ -1,35 +1,57 @@
-import * as Phaser from "phaser";
 import type { Scene } from "phaser";
 import { Enemy, ENEMY_TYPES } from "../entities/enemy";
 import { Player } from "../entities/player";
-import { sampleHeight } from "../systems/noise";
-import { getBiome, heightToBiome } from "../systems/biomes";
+import { biomeAt as solveBiomeAt } from "../systems/biomes";
+import { TILE } from "../systems/terrain";
 import type { EffectSystem } from "./EffectSystem";
+import { TURN_STEP_MS, ADJACENT_RADIUS_PX } from "./turnDirector";
 import { DROPS, ITEMS, rollDrop } from "../items/item";
 import { InventoryStore } from "../gameState/inventory";
 import { CharacterStore } from "../gameState/character";
 
 /**
- * Enemy flavor pools per biome — walking into a new band reshapes who you fight.
- * Each pool lists the flavors that can appear in that terrain, so packs mix types.
+ * Enemy flavor pools per biome (overhaul M1, §2g). The world is now the
+ * natural 11-biome map, so encounters spawn from the terrain the player
+ * stands on: natural beasts in the natural biomes, Veil-corrupted horrors in
+ * the three rare unnatural pockets. An empty pool (deep water) means the
+ * spawn scan looks for the nearest shore instead — water is a safe harbor.
  */
 const BIOME_POOL: Record<string, string[]> = {
-  obsidian: ["wraith", "boar", "brute"], // mid obsidian wastes → shadowy undead, hunting boars + brutes
-  ember: ["imp", "cultist"], // hot deep hollows → quick fire imps + cultists
-  frost: ["frostWight", "wolf"], // cold highlands → slow ice wights + wolves
+  water: [], // safe harbor — spawn scan falls back to the nearest shore
+  beach: ["rat"],
+  plains: ["rat", "boar"],
+  forest: ["wolf", "boar", "rat"],
+  desert: ["rat"],
+  snow: ["wolf"],
+  mountain: ["wolf", "boar"],
+  marsh: ["rat", "wolf"],
+  obsidian: ["wraith", "brute", "boar"], // Veil wastes: shadowy undead + corrupted beasts
+  ember: ["imp", "cultist"], // hot hollows: quick fire imps + cultists
+  frost: ["frostWight", "wolf"], // cold reach: slow ice wights + wolves
 };
 
-/** Pick a random enemy flavor from the biome pool (uniform across the pool). */
+/** 8 neighbour offsets (tile steps) used to find a shore when standing in water. */
+const SHORE_SCAN: ReadonlyArray<readonly [number, number]> = [
+  [1, 0], [-1, 0], [0, 1], [0, -1],
+  [1, 1], [1, -1], [-1, 1], [-1, -1],
+];
+
+/**
+ * Deeper floors bias spawns toward the toughest flavors (roguelite ramp) —
+ * applied across biomes so the Veil creeps into every encounter as you descend.
+ */
+const TOUGH_FLAVORS = ["brute", "cultist", "frostWight"];
+
+/** Pick a random enemy flavor from a pool (uniform across the pool). */
 function pickEnemyKey(pool: string[]): string {
   return pool[Math.floor(Math.random() * pool.length)];
 }
 
 /**
- * Depth-band stat multipliers — escalating difficulty per Veil-reset band. Each
- * band widens as you descend so the ramp stays readable (not a straight line):
- * enemies take more hits, hit harder, move faster, strike more often, and pack
- * tighter the deeper you go. `aggression` drives the enemy's contact cooldown and
- * separation tightness at runtime.
+ * Depth-band stat multipliers — escalating difficulty per depth band. In the
+ * turn loop `speed`/`aggression` are vestigial (one action per turn, grid
+ * movement); `vitality`/`damage` still scale foes, and `damage` additionally
+ * folds in the night bias at strike time.
  */
 const DEPTH_BANDS = [
   { at: 0, vitality: 1.0, damage: 1.0, speed: 1.0, aggression: 1.0 },
@@ -39,24 +61,22 @@ const DEPTH_BANDS = [
 ];
 
 /**
- * Encounter / combat system.
+ * Encounter / combat system (turn-based — overhaul M1, §2g).
  *
- * Spawns enemies from the terrain directly beneath the player (noise height ->
- * biome -> enemy flavor) and runs their chase AI each frame. Enemies deal contact
- * damage to the player on a per-type cooldown; destroyed instances are removed so
- * the pack never leaks. Spawn count scales with depth for a roguelite ramp.
+ * Owns the enemy pack: biome-tied spawning, depth-band scaling, night bias,
+ * per-enemy turn actions (step / flee / strike — decided here, paced by the
+ * scene's TurnDirector), and the death payoff (loot, XP, kill hooks). It
+ * never moves or attacks on its own — the scene's turn loop is the only
+ * driver, which is what eliminates the real-time dogpiles.
  */
 export class CombatSystem {
   private readonly spawnRadius = 96; // px around the player where packs form
   private readonly minAlive = 2;
 
-  /**
-   * Night/hunt bias (Phase D schedule hook): the scene pushes the sky clock's
-   * phase here — monsters fielded or alive at night strike harder and tighter.
-   */
+  /** Night/hunt bias (Phase D schedule hook): folded into strike damage. */
   private nightMult = 1;
 
-  /** Current floor — drives how many enemies field (set by GameManager). */
+  /** Current floor — drives pack size + depth band (set by GameManager). */
   public floor = 0;
 
   private enemies: Enemy[] = [];
@@ -73,20 +93,9 @@ export class CombatSystem {
    * turns it into a flourish; the XP itself is already banked in CharacterStore.
    */
   public onLevelUp?: (levelsGained: number) => void;
-
-  /**
-   * Optional spawn callback (scene-owned): fired right after a fresh enemy is
-   * fully initialized, before it joins the pack. The scene uses it to route
-   * new foes through the Light2D pipeline so they join the lit world.
-   */
+  /** Optional spawn callback (scene-owned): fired right after a fresh enemy is fully initialized. */
   public onSpawn?: (enemy: Enemy) => void;
-
-  /**
-   * Optional despawn callback (scene-owned): fired immediately before an enemy
-   * is destroyed — both when it dies and when the pack is cleared. The scene
-   * uses it to detach the foe's tracked lights (glowing eyes, phase-B) so no
-   * light object outlives its owner.
-   */
+  /** Optional despawn callback (scene-owned): fired immediately before an enemy is destroyed. */
   public onDespawn?: (enemy: Enemy) => void;
 
   constructor(
@@ -114,20 +123,17 @@ export class CombatSystem {
   }
 
   /**
-   * Set the night/hunt bias for every live enemy AND every future spawn
-   * (Phase D: driven by LightingSystem.onPhaseChange). 1 = neutral daylight;
-   * >1 at night shortens strike cooldowns and tightens pack spacing via the
-   * enemy's composed aggression.
+   * Set the night/hunt bias for every future strike (Phase D: driven by
+   * LightingSystem.onPhaseChange). 1 = neutral daylight; >1 at night makes
+   * every foe's blow land harder.
    */
   public setNightAggression(mult: number): void {
     this.nightMult = Math.max(0.5, mult);
-    for (const e of this.enemies) e.setNightFactor(this.nightMult);
   }
 
   /** Biome key at a world coordinate — the terrain an encounter spawns from. */
   public biomeAt(x: number, y: number): string | undefined {
-    const biome = getBiome(heightToBiome(sampleHeight(x, y)));
-    return biome?.key;
+    return solveBiomeAt(x, y);
   }
 
   /** How many enemies to field this floor (capped so packs stay readable). */
@@ -135,14 +141,32 @@ export class CombatSystem {
     return Math.min(this.minAlive + this.floor, 6);
   }
 
+  /** All currently-living enemies (the scene's turn loop iterates this). */
+  public aliveEnemies(): Enemy[] {
+    return this.enemies.filter((e) => e.isAlive);
+  }
+
+  /**
+   * Resolve the flavor pool for a spawn point: the biome's pool, or the
+   * nearest shore's pool when standing in deep water (water itself is a
+   * safe harbor — nothing spawns there).
+   */
+  private poolFor(x: number, y: number): string[] {
+    const pool = BIOME_POOL[solveBiomeAt(x, y)] ?? [];
+    if (pool.length > 0) return pool;
+    for (const [ox, oy] of SHORE_SCAN) {
+      const near = BIOME_POOL[solveBiomeAt(x + ox * TILE, y + oy * TILE)] ?? [];
+      if (near.length > 0) return near;
+    }
+    return [];
+  }
+
   /** Spawn a fresh pack around the player based on the terrain beneath them. */
   async spawnNearPlayer(): Promise<void> {
-    const biomeKey = this.biomeAt(this.player.x, this.player.y) ?? "obsidian";
-    // Deeper floors bias toward the tougher half of each pool (roguelite ramp).
-    const tough = ["brute", "cultist"];
-    const key = Math.random() < 0.4 + this.floor * 0.05 ? pickEnemyKey(tough) : pickEnemyKey(BIOME_POOL[biomeKey]);
+    const pool = this.poolFor(this.player.x, this.player.y);
+    if (pool.length === 0) return; // deep water: no encounter this time
     for (let i = 0; i < this.enemyCountForFloor(); i++) {
-      await this.spawnOne(key);
+      await this.spawnOne(pool);
     }
   }
 
@@ -157,35 +181,32 @@ export class CombatSystem {
 
   /**
    * Spawn `count` ambushers at the player's position (the Rest system's
-   * interrupt payoff). Uses the local biome's pool — a ambush in the Veil
+   * interrupt payoff). Uses the local biome's pool — an ambush in the Veil
    * wastes fields wastes' horrors — with the same depth scaling and night
    * factor a normal spawn gets.
    */
   public async spawnAmbushers(count: number): Promise<void> {
-    const biomeKey = this.biomeAt(this.player.x, this.player.y) ?? "obsidian";
-    const key = pickEnemyKey(BIOME_POOL[biomeKey] ?? BIOME_POOL.obsidian);
+    const pool = this.poolFor(this.player.x, this.player.y);
+    if (pool.length === 0) return;
     for (let i = 0; i < count; i++) {
-      await this.spawnOne(key);
+      await this.spawnOne(pool);
     }
   }
 
-  /** Advance all enemies by `dt` seconds, then reap destroyed ones. */
+  /**
+   * Per-frame maintenance: sync enemy sprites to their (tween-driven) world
+   * positions and reap destroyed ones. Enemies never act here — all turn
+   * actions flow through actEnemy(), which the scene's TurnDirector paces.
+   */
   public update(dt: number): void {
-    // Resolve a live melee swing against nearby foes first, so damage lands at
-    // their current positions before they move this frame (and before the reap).
-    if (this.player.isAttacking) {
-      this.player.resolveMeleeHits(this.enemies);
-    }
+    for (const e of this.enemies) e.update(dt);
 
-    for (const e of [...this.enemies]) e.update(dt);
-
-    const dead = this.enemies.filter((e) => e.vitality <= 0);
+    const dead = this.enemies.filter((e) => !e.isAlive);
     for (const e of dead) {
       // Death-burst particle scatter tinted to the foe's palette accent.
       if (this.effects) {
-        const en = e as Enemy;
-        const hex = "#" + en.getDeathColor().toString(16).padStart(6, "0");
-        this.effects.deathBurst(en.x, en.y, 14, hex);
+        const hex = "#" + e.getDeathColor().toString(16).padStart(6, "0");
+        this.effects.deathBurst(e.x, e.y, 14, hex);
       }
       // Loot drop: deeper floors raise the odds so endgame brutes/cultists feel
       // rewarding. Rolls from the foe's flavor table (see DROPS), keyed by type.
@@ -193,15 +214,51 @@ export class CombatSystem {
       // XP award: base XP per flavor, scaled by the current depth band so
       // deeper (tougher) foes pay more. Levels gained fire the scene flourish.
       this.awardXpFor(e);
-      // Notify the scene at the moment of death — it fires a pickup flourish and,
-      // if the drop was an item, plays the loot sound right there.
+      // Notify the scene at the moment of death — it fires a pickup flourish
+      // and, if the drop was an item, plays the loot sound right there.
       this.onKill?.();
       // Detach any tracked lights (glowing eyes) before the entity goes away.
       this.onDespawn?.(e);
       e.destroy();
       this._kills++;
     }
-    if (dead.length > 0) this.enemies = this.enemies.filter((e) => !dead.includes(e));
+    if (dead.length > 0) this.enemies = this.enemies.filter((e) => dead.indexOf(e) === -1);
+  }
+
+  /**
+   * One enemy's single turn action (the scene's TurnDirector grants it):
+   *
+   * - **Adjacent** (within the turn-combat grid) -> strike: play the lunge
+   *   beat, then land the depth/night-scaled blow via the wired strike
+   *   callback (CombatSystem.damagePlayer).
+   * - **Hunting flavor, unprovoked, player far** -> flee one tile away (the
+   *   skittish beasts only turn when cornered or wounded).
+   * - **Otherwise** -> step one tile toward the player.
+   *
+   * `onDone` fires once the action's animation completes so the director can
+   * pace the next enemy's beat.
+   */
+  public actEnemy(enemy: Enemy, onDone: () => void): void {
+    if (!enemy.isAlive || !this.player.isAlive) {
+      onDone();
+      return;
+    }
+    const dx = this.player.x - enemy.x;
+    const dy = this.player.y - enemy.y;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist <= ADJACENT_RADIUS_PX) {
+      enemy.playStrike(TURN_STEP_MS, () => {
+        enemy.strike(); // fires the wired callback -> damagePlayer(scaled)
+        onDone();
+      });
+      return;
+    }
+    if (enemy.behavior === "hunting" && !enemy.provoked && dist > enemy.provokeRadius) {
+      enemy.stepAwayFrom(this.player.x, this.player.y, TURN_STEP_MS, onDone);
+      return;
+    }
+    enemy.stepToward(this.player.x, this.player.y, TURN_STEP_MS, onDone);
   }
 
   /** Number of enemies currently alive — feeds the Threats HUD stat. */
@@ -215,10 +272,14 @@ export class CombatSystem {
   }
 
   /** Spawn a fresh enemy of `enemyKey` around the player, then track it. */
-  private async spawnOne(enemyKey: string): Promise<void> {
-    const type = ENEMY_TYPES[enemyKey] ?? ENEMY_TYPES.wraith;
-    // Escalating depth: scale this foe's stats by its floor's depth band so each
-    // Veil-reset pushes you into tougher, faster, more durable enemies.
+  private async spawnOne(pool: string[]): Promise<void> {
+    // Deeper floors bias toward the tougher half of the encounter table.
+    const key =
+      Math.random() < 0.4 + this.floor * 0.05 && TOUGH_FLAVORS.length
+        ? TOUGH_FLAVORS[Math.floor(Math.random() * TOUGH_FLAVORS.length)]
+        : pickEnemyKey(pool);
+    const type = ENEMY_TYPES[key] ?? ENEMY_TYPES.wraith;
+    // Escalating depth: scale this foe's vitality by its floor's depth band.
     const s = this.depthScale(this.floor);
 
     // Spread the new member slightly off-center so packs don't stack on one tile.
@@ -230,22 +291,22 @@ export class CombatSystem {
     const enemy = new Enemy(this.scene, type);
     await enemy.init({ x, y });
     enemy.setTarget(this.player);
-    enemy.setPack([...this.enemies]);
-    // Scale the contact damage this foe deals by its depth band.
-    enemy.setOnStrike(() => this.damagePlayer(type.damage * s.damage));
+    // Strike damage is computed at strike time (depth band + live night bias).
+    enemy.setOnStrike(() => this.damagePlayer(this.strikeDamage(type)));
     if (enemy.vitality !== type.maxVitality) {
       enemy.vitality = Math.round(type.maxVitality * s.vitality);
     }
-    // Deeper floors make the same foe move faster, strike more often, and pack tighter.
-    enemy.setSpeedScale(s.speed);
-    enemy.setAggression(s.aggression);
-    // Night bias applies at birth too — a monster spawned after dusk hunts hot.
-    enemy.setNightFactor(this.nightMult);
     this.onSpawn?.(enemy);
     this.enemies.push(enemy);
   }
 
-  /** Apply contact damage to the player (called by an enemy on a strike). */
+  /** Depth band + night bias -> the damage this foe's blow lands for. */
+  private strikeDamage(type: { damage: number }): number {
+    const band = DEPTH_BANDS[this.depthBand];
+    return Math.max(1, Math.round(type.damage * band.damage * this.nightMult));
+  }
+
+  /** Apply a strike's damage to the player (called when an enemy hits). */
   public damagePlayer(amount: number): void {
     this.player.takeDamage(amount);
   }
@@ -253,7 +314,7 @@ export class CombatSystem {
   /**
    * Bank XP for a slain enemy: the flavor's base XP scaled by the current depth
    * band's vitality multiplier (deeper floors = tougher foes = richer reward).
-   * Returns the levels gained so callers can react (0 = no level-up).
+   * Levels gained fire the scene flourish.
    */
   private awardXpFor(enemy: Enemy): void {
     const type = ENEMY_TYPES[enemy.getFlavorKey()];

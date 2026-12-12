@@ -24,6 +24,8 @@ interface HudState {
   hour: number;
   /** Current day phase ("dawn" | "day" | "dusk" | "night"). */
   phase: string;
+  /** Turn-loop phase for the HUD indicator ("player" | "enemies" | "dead"). */
+  turn: string;
 }
 
 const HUD_POLL_MS = 100; // ~10Hz is plenty for a bar readout
@@ -55,6 +57,7 @@ export default function GamePage() {
     day: 1,
     hour: 9,
     phase: "day",
+    turn: "player",
   });
 
   // Mount the Phaser game into the canvas container once the DOM is ready.
@@ -194,12 +197,29 @@ export default function GamePage() {
           can never overlap the stat panels at any orientation). Tapping it
           opens the classic RPG Rest & Wait modal. */}
 
+      {/* Turn indicator (overhaul M1): the classic RPG "whose move is it" chip,
+          pinned just below the top HUD row. YOUR TURN (green) while the player
+          may act, ENEMY TURN (ember) while the pack resolves its actions —
+          the transient "resolving" phase is filtered engine-side so this never
+          flickers mid-beat. Hidden once dead (the death overlay takes over). */}
+      {(hud.turn === "player" || hud.turn === "enemies") && (
+        <div
+          className={`pointer-events-none absolute left-1/2 top-16 z-20 -translate-x-1/2 rounded-md border px-2.5 py-1 font-mono text-[10px] uppercase tracking-widest backdrop-blur sm:top-20 sm:text-xs ${
+            hud.turn === "player"
+              ? "border-emerald-500/40 bg-emerald-950/60 text-emerald-300"
+              : "border-ember/50 bg-red-950/60 text-ember"
+          }`}
+        >
+          {hud.turn === "player" ? "Your Turn" : "Enemy Turn"}
+        </div>
+      )}
+
       {/* Rest outcome toast — heals, waits, and ambush/combat-check failures
           reported back by the engine via obsidian-rest-result. Sits below the
-          top HUD row so it never covers the stat panels either. */}
+          turn chip so it never covers the stat panels either. */}
       {restToast && (
         <div
-          className={`pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2 rounded-md border px-3 py-1.5 font-mono text-xs backdrop-blur sm:top-20 ${
+          className={`pointer-events-none absolute left-1/2 top-28 z-30 -translate-x-1/2 rounded-md border px-3 py-1.5 font-mono text-xs backdrop-blur sm:top-32 ${
             restToast.ok
               ? "border-emerald-500/40 bg-emerald-950/70 text-emerald-200"
               : "border-red-500/40 bg-red-950/70 text-red-200"
@@ -371,7 +391,7 @@ export default function GamePage() {
       {/* Creation overlay — blocks the game until the character is sealed.
           Runs exactly once; the store flips needsCreation when it completes. */}
       {needsCreation && (
-        <div className="pointer-events-auto absolute inset-0 z-40 flex items-center justify-center overflow-y-auto bg-obsidian/80 p-2 backdrop-blur-sm sm:p-4">
+        <div className="ui-scroll pointer-events-auto absolute inset-0 z-40 flex items-center justify-center overflow-y-auto bg-obsidian/80 p-2 backdrop-blur-sm sm:p-4">
           <CharacterCreation className="max-h-[94dvh] w-[min(94vw,30rem)]" />
         </div>
       )}

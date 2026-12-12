@@ -8,6 +8,22 @@ import { GameScene } from "./scenes/game";
  * (the full-screen canvas container in src/app/page.tsx). The main gameplay scene
  * is mounted: it runs player movement, camera follow, and noise-driven terrain.
  */
+/** The live game instance (if any) — Exit to Main Menu tears it down. */
+let currentGame: Phaser.Game | null = null;
+
+/**
+ * Tear down the running Phaser game completely (canvas included) so a fresh
+ * one can be created on the next mount. Called by the Exit-to-Main-Menu flow.
+ */
+export function destroyGame(): void {
+  try {
+    currentGame?.destroy(true);
+  } catch {
+    /* double-destroy is harmless — the goal is a clean slate either way */
+  }
+  currentGame = null;
+}
+
 export function initGame(container: HTMLElement): void {
   const game = new Phaser.Game({
     parent: container,
@@ -34,5 +50,6 @@ export function initGame(container: HTMLElement): void {
   });
 
   // Keep a reference so later code can reach the running game if needed.
+  currentGame = game;
   (container as unknown as { __game?: Phaser.Game }).__game = game;
 }
