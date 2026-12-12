@@ -86,8 +86,9 @@ export class CombatSystem {
   /** Transient feedback shared with the player/scene (optional, set at wiring time). */
   private readonly effects?: EffectSystem;
 
-  /** Optional kill callback (scene-owned) fired when an enemy dies. */
-  public onKill?: () => void;
+  /** Optional kill callback (scene-owned): fired with the slain enemy at the
+   *  moment of death — the scene wires SFX + quest progress (M3b) here. */
+  public onKill?: (enemy: Enemy) => void;
   /**
    * Optional level-up callback (scene-owned): fired with the number of levels
    * gained when a kill's XP pushes the character past a threshold. The scene
@@ -120,7 +121,7 @@ export class CombatSystem {
     private readonly scene: Scene,
     private readonly player: Player,
     effects?: EffectSystem,
-    onKill?: () => void,
+    onKill?: (enemy: Enemy) => void,
   ) {
     this.effects = effects;
     this.onKill = onKill;
@@ -260,9 +261,9 @@ export class CombatSystem {
       // XP award: base XP per flavor, scaled by the current depth band so
       // deeper (tougher) foes pay more. Levels gained fire the scene flourish.
       this.awardXpFor(e);
-      // Notify the scene at the moment of death — it fires a pickup flourish
-      // and, if the drop was an item, plays the loot sound right there.
-      this.onKill?.();
+      // Notify the scene at the moment of death — it fires the hit flourish
+      // and feeds the kill to the quest system (M3b).
+      this.onKill?.(e);
       // Detach any tracked lights (glowing eyes) before the entity goes away.
       this.onDespawn?.(e);
       e.destroy();

@@ -8,7 +8,7 @@ design, or progress changes so future sessions pick up exactly where we left off
 - **Genre:** Top-down retro procedural roguelite (dark, atmospheric descent/exploration)
 - **Platform:** Web — Progressive Web App (PWA), runs in any modern browser
 - **Engine/Framework:** Phaser 3.80 for the game runtime; Next.js 15 (App Router) as the app shell + Tailwind CSS for HUD/overlays
-- **Status:** Pre-production — **turn-based RPG overhaul** (§2g): M1 (viewport lock + pixel art + turn-based core) **shipped**; M2 (title screen + multi-slot save/load) **shipped**; M3a (sites: tutorial glade + portal + random town + safe spawning) **shipped**; M3b (vendor shop + quest giver + starter quest) next.
+- **Status:** Pre-production — **turn-based RPG overhaul** (§2g): M1 (viewport lock + pixel art + turn-based core) **shipped**; M2 (title screen + multi-slot save/load) **shipped**; M3a (sites: tutorial glade + portal + random town + safe spawning) **shipped**; M3b (vendor shop + quest giver + starter quest) **shipped** — overhaul complete, world-sim phases (§2c/§2e) next.
 
 ## 2. Design Pillars (LOCKED IN with player — 2025 revision)
 1. **Split aesthetic:** obsidian/black-glass is the FRAME — intro screens, menus, HUD chrome, and the Veil-corrupted zones. The WORLD itself is naturalistic and standard per biome (greens for plains/forest/jungle, sands for beach/desert, whites/light-greys/light-blue for snow, greys/browns + green grass for mountains, blues/greens for water, browns/greys + green plants for mud/marsh, tile/stone/wood pavements + brighter carpets/rugs for towns & indoors).
@@ -226,11 +226,47 @@ Split into two commits (sequencing rule below):
   on buildable land, town-state semantics). Full-repo typecheck 0 errors;
   `next build` green (`/` still prerenders without engine code).
 
-#### M3b — Vendor shop + quest giver + starter quest *(next)*
+#### M3b — Vendor shop + quest giver + starter quest — ✅ IMPLEMENTED
 - Vendor shop modal (React, buys weapons/armor/potions with CharacterStore
   gold), quest-giver dialog, `QuestSystem` (one tracked objective: kill/collect
-  target + count, XP + gold reward), HUD quest tracker fed from the snapshot.
+  target + count, XP + gold reward), HUD quest tracker.
 - Starter quest: "cull the rats" (rats spawn naturally on the outskirts).
+
+**M3b implementation notes (shipped):**
+- `gameState/quests.ts` — pure (phaser-free) QuestSystemStore singleton: one
+  quest slot, `QuestDef` table (M3b: `starter` — slay 5 rats, +20 XP +25g),
+  `notifyKill`/`notifyCollect` feeds, automatic completion at count (reward
+  granted immediately), `exportPayload`/`applyPayload` ride named saves as an
+  additive optional field, `obsidian-quest-update` event for live React sync.
+  Phaser-free so the statically-imported Title Screen can reset it on New Game.
+- `items/shop.ts` — pure vendor stock (13 keys: consumables → helmets → body →
+  weapons, cheapest first) + `buyItem` (ownership check → gold check → spend →
+  add, with a refund guarantee if the bag rejects the add). Price = the item's
+  listed `value`. Unique-key inventory means carried items show "Owned" —
+  consumables free the slot on use, so potions are repeatably buyable.
+- `scenes/game.ts` — the CombatSystem kill hook now passes the slain Enemy and
+  feeds `getQuestSystem().notifyKill(enemy.getFlavorKey())`; save payloads
+  carry `quest` (SavePayload additive field) and load restores it.
+- `components/ui/ShopModal.tsx` — vendor screen: live gold readout, stock rows
+  with rarity dot / stat hints / price, Buy / Owned / unaffordable states,
+  purchase feedback line ("Bought Iron Sword · −25g" / "Not enough gold").
+- `components/ui/QuestDialog.tsx` — elder exchange with three live states:
+  offer (pitch + Accept), in-progress (progress bar X/N), done (thank-you).
+  Subscribes to `obsidian-quest-update` so kills progress it in real time.
+- `components/ui/GameUI.tsx` — routes the decoupled `obsidian-interact` event
+  to the shop/quest dialog; **quest tracker chip** pinned top-left (classic
+  RPG quest-log position) showing title + live progress; completion toast;
+  the turn chip moved top-right so the two never collide on narrow phones.
+- `world/SiteManager.ts` — the elder's bobbing "!" beacon now follows the
+  quest slot: it hides the moment a quest is accepted and returns when the
+  slot clears (New Game / load), synced via `obsidian-quest-update`.
+- **Stacking fix:** `z-31`/`z-32` were used by the modal overlays but Tailwind's
+  default z-scale skips them — the classes generated no CSS, so modals rendered
+  UNDER the z-10/z-20/z-30 HUD (a likely contributor to the reported modal
+  overlaps). `tailwind.config.ts` now declares both explicitly.
+- Verified: full-repo typecheck 0 errors; `next build` green (`/` still
+  prerenders without engine code); quest logic runtime-tested (target matching,
+  count cap, auto-completion, reward grant, post-completion immunity).
 
 **Sequencing rule:** each milestone = one commit (plan → implement → typecheck +
 `next build` green → PROJECT.md updated → push → Vercel green) before the next begins.
@@ -296,10 +332,12 @@ the-obsidian-path/
     │   │   ├── sites.ts      # pure Site/SiteObject data: tutorial glade + random town, pickTownTile
     │   │   └── SiteManager.ts # props/labels/dummies/portal light, safe-zone + biome queries, NPC taps
     │   ├── items/
-    │   │   └── item.ts   # ItemDef templates + ItemLight + ConsumableEffect (heal/buff)
+    │   │   ├── item.ts   # ItemDef templates + ItemLight + ConsumableEffect (heal/buff)
+    │   │   └── shop.ts   # NEW (M3b): pure vendor stock + buyItem (gold check → spend → add, refund-safe)
     │   ├── gameState/    # run state, persistence, stores
     │   │   ├── gameManager.ts  # floor/vitality/kills + snapshot (incl. turn phase)
     │   │   ├── townState.ts    # NEW (M3a): phaser-free starting-town singleton (tile + name)
+    │   │   ├── quests.ts       # NEW (M3b): phaser-free QuestSystem — one slot, kill/collect objectives, save-serializable
     │   │   ├── character.ts    # CharacterStore: stats/XP/appearance + serialize/restore + resetForNewGame
     │   │   ├── inventory.ts    # InventoryStore: equip slots + consumables + serialize/restore
     │   │   ├── stats.ts        # 5 base stats, derived abilities, roles, XP/level, charisma helpers
@@ -311,7 +349,7 @@ the-obsidian-path/
     │       ├── noise.ts        # seeded simplex-noise (deterministic: height/moisture/temp/corruption)
     │       ├── biomes.ts       # 12 biomes (11 natural + town ground) + corruption solver
     │       ├── terrain.ts      # TerrainSystem: pixel tiles + deterministic props, tileBiomeOverride hook, TILE re-export
-    │       ├── saveManager.ts  # legacy slot records + named-save API (obsidian-path.saves.v1; additive `site` field)
+    │       ├── saveManager.ts  # legacy slot records + named-save API (obsidian-path.saves.v1; additive `site` + `quest` fields)
     │       ├── LightingSystem.ts # SkyClock (40-min day) + ambient day/night controller
     │       ├── LightSourceRegistry.ts # key-addressed point lights: flicker + attach/detach
     │       ├── OcclusionSystem.ts # DDA raycast visibility polygons (SolidityProvider seam)
@@ -329,10 +367,26 @@ the-obsidian-path/
         ├── Doll.tsx            # paper-doll renderer
         ├── InventoryPanel.tsx  # live equip-slots + consumables panel
         ├── RestModal.tsx       # Sleep/Wait modal: presets + free picker, combat-gated
+        ├── ShopModal.tsx       # NEW (M3b): vendor buy screen — live gold, stock rows, Buy/Owned states
+        ├── QuestDialog.tsx     # NEW (M3b): elder exchange — offer / in-progress / done states
         └── HudPanel.tsx        # dark panel wrapper
 ```
 
 ## 6. Progress Log
+- [x] **OVERHAUL M3b — Vendor shop + quest giver + starter quest (§2g)** — shipped:
+  pure `QuestSystem` (`gameState/quests.ts`: one slot, slay-5-rats starter
+  quest, auto-completion at count with +20 XP +25g, save-serializable payload,
+  `obsidian-quest-update` live events), pure vendor layer (`items/shop.ts`:
+  13-key stock, refund-safe `buyItem`), `ShopModal` (live gold, Buy/Owned/
+  unaffordable states) + `QuestDialog` (offer/progress/done) routed from the
+  SiteManager's `obsidian-interact` event, HUD quest tracker chip (top-left,
+  turn chip moved top-right to avoid collisions), completion toast, elder's
+  "!" beacon hides while a quest is held, SavePayload additive `quest` field
+  (rides named saves; TitleScreen New Game clears it). Also fixed a latent
+  stacking bug: `z-31`/`z-32` weren't in Tailwind's default scale, so modal
+  overlays rendered UNDER the HUD — now declared in `tailwind.config.ts`.
+  Verified: full-repo typecheck 0 errors, `next build` green, quest logic
+  runtime-tested (target matching / count cap / rewards).
 - [x] **OVERHAUL M3a — Sites: tutorial glade + portal + random town + safe spawning (§2g)** — shipped:
   pure site data layer (`world/sites.ts`: tutorial 19×19 glade at the origin with
   hint signs + 3 passive dummies + north portal; 15×15 fenced town with south gate,

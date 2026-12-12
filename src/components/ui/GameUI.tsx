@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Compass, Download, Heart, Moon, Skull, Sparkles, Sun, User } from "lucide-react";
+import { Compass, Download, Heart, Moon, ScrollText, Skull, Sparkles, Sun, User } from "lucide-react";
 import { initGame } from "@/engine";
 import { getInstance } from "@/engine/gameState/gameManager";
 import { CharacterStore } from "@/engine/gameState/character";
@@ -11,6 +11,12 @@ import { InventoryPanel } from "@/components/ui/InventoryPanel";
 import { CharacterSheet } from "@/components/ui/CharacterSheet";
 import { CharacterCreation } from "@/components/ui/CharacterCreation";
 import { RestModal } from "@/components/ui/RestModal";
+import { ShopModal } from "@/components/ui/ShopModal";
+import { QuestDialog } from "@/components/ui/QuestDialog";
+import { getQuestSystem, QUEST_UPDATE_EVENT, type QuestView } from "@/engine/gameState/quests";
+// Type-only import: erased at compile time, so the (phaser-backed) SiteManager
+// never enters the SSR graph through this statically-imported component.
+import type { SiteInteractPayload } from "@/engine/world/SiteManager";
 
 interface HudState {
   vitality: number;
@@ -163,6 +169,44 @@ export default function GamePage() {
     return () => window.removeEventListener("obsidian-rest-result", onResult);
   }, []);
 
+  // --- NPC interactions + quest tracker (overhaul M3b) -----------------------
+  // Tapping a town NPC dispatches the decoupled `obsidian-interact` event
+  // (SiteManager) — this component routes it to the shop or quest dialog. The
+  // quest tracker chip reads the single quest slot directly from the pure
+  // QuestSystem store, refreshed by its update event (kills progress live).
+  const [npc, setNpc] = useState<SiteInteractPayload | null>(null);
+  useEffect(() => {
+    function onInteract(e: Event) {
+      const d = (e as CustomEvent).detail as SiteInteractPayload | undefined;
+      if (!d) return;
+      setNpc(d);
+    }
+    window.addEventListener("obsidian-interact", onInteract);
+    return () => window.removeEventListener("obsidian-interact", onInteract);
+  }, []);
+
+  const [questView, setQuestView] = useState<QuestView | null>(() => getQuestSystem().view());
+  const [questToast, setQuestToast] = useState<string | null>(null);
+  useEffect(() => {
+    let wasCompleted = getQuestSystem().view()?.completed ?? false;
+    function refresh() {
+      const v = getQuestSystem().view();
+      setQuestView(v);
+      // Toast the moment the quest flips to complete (reward already granted).
+      if (v && v.completed && !wasCompleted) {
+        setQuestToast(`Quest complete — ${v.title} · +${v.reward.xp} XP · +${v.reward.gold}g`);
+        window.setTimeout(() => setQuestToast(null), 4000);
+      }
+      wasCompleted = v?.completed ?? false;
+    }
+    window.addEventListener(QUEST_UPDATE_EVENT, refresh);
+    const id = window.setInterval(refresh, 1000);
+    return () => {
+      window.removeEventListener(QUEST_UPDATE_EVENT, refresh);
+      window.clearInterval(id);
+    };
+  }, []);
+
   // World clock button ("Day X · HH:MM · Phase") — shared by both the
   // landscape and portrait top-row layouts. Tapping it opens the Rest & Wait
   // modal. Lives in the flex flow (pointer-events-auto inside the
@@ -197,20 +241,46 @@ export default function GamePage() {
           can never overlap the stat panels at any orientation). Tapping it
           opens the classic RPG Rest & Wait modal. */}
 
-      {/* Turn indicator (overhaul M1): the classic RPG "whose move is it" chip,
-          pinned just below the top HUD row. YOUR TURN (green) while the player
-          may act, ENEMY TURN (ember) while the pack resolves its actions —
-          the transient "resolving" phase is filtered engine-side so this never
-          flickers mid-beat. Hidden once dead (the death overlay takes over). */}
+      {/* Turn indicator (overhaul M1): the classic RPG "whose move is it" chip.
+          YOUR TURN (green) while the player may act, ENEMY TURN (ember) while
+          the pack resolves its actions — the transient "resolving" phase is
+          filtered engine-side so this never flickers mid-beat. Hidden once
+          dead (the death overlay takes over). Anchored TOP-RIGHT (M3b) so it
+          never collides with the quest tracker chip pinned top-left. */}
       {(hud.turn === "player" || hud.turn === "enemies") && (
         <div
-          className={`pointer-events-none absolute left-1/2 top-16 z-20 -translate-x-1/2 rounded-md border px-2.5 py-1 font-mono text-[10px] uppercase tracking-widest backdrop-blur sm:top-20 sm:text-xs ${
+          className={`pointer-events-none absolute right-2 top-16 z-20 rounded-md border px-2.5 py-1 font-mono text-[10px] uppercase tracking-widest backdrop-blur sm:right-4 sm:top-20 sm:text-xs ${
             hud.turn === "player"
               ? "border-emerald-500/40 bg-emerald-950/60 text-emerald-300"
               : "border-ember/50 bg-red-950/60 text-ember"
           }`}
         >
           {hud.turn === "player" ? "Your Turn" : "Enemy Turn"}
+        </div>
+      )}
+
+      {/* Quest tracker chip (overhaul M3b): the active quest + live progress,
+          pinned top-left below the vitality panel — the classic RPG quest-log
+          position. Hidden once the quest completes (the completion toast takes
+          over for a moment). Truncates rather than wrapping, so it can never
+          push the clock or stats out of the top row. */}
+      {questView && !questView.completed && (
+        <div className="pointer-events-none absolute left-2 top-16 z-20 max-w-[46%] sm:left-4 sm:top-20">
+          <div className="flex items-center gap-1.5 rounded-md border border-amber-400/30 bg-pathstone/85 px-2 py-1 backdrop-blur">
+            <ScrollText className="h-3 w-3 shrink-0 text-amber-300" />
+            <span className="truncate font-mono text-[10px] text-amber-100 sm:text-[11px]">
+              {questView.title} · {questView.progress}/{questView.count}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Quest completion toast — fires the moment the last objective falls
+          (the reward is already granted engine-side by then). Sits just below
+          the rest toast slot so the two never overlap. */}
+      {questToast && (
+        <div className="pointer-events-none absolute left-1/2 top-[10.5rem] z-30 -translate-x-1/2 rounded-md border border-amber-400/40 bg-amber-950/70 px-3 py-1.5 font-mono text-xs text-amber-200 backdrop-blur">
+          {questToast}
         </div>
       )}
 
@@ -362,6 +432,31 @@ export default function GamePage() {
             phase={hud.phase}
             threats={hud.threats}
             onClose={() => setRestOpen(false)}
+          />
+        </div>
+      )}
+
+      {/* NPC dialogs (overhaul M3b): tapping the town vendor opens the shop,
+          tapping the elder opens the quest dialog. Routed from the decoupled
+          `obsidian-interact` event; the dim backdrop closes on outside tap. */}
+      {npc?.kind === "vendor" && (
+        <div className="pointer-events-auto absolute inset-0 z-32 flex items-center justify-center p-2 sm:p-4">
+          <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setNpc(null)} />
+          <ShopModal
+            className="relative w-[min(94vw,24rem)]"
+            vendorName={npc.name}
+            onClose={() => setNpc(null)}
+          />
+        </div>
+      )}
+      {npc?.kind === "questGiver" && (
+        <div className="pointer-events-auto absolute inset-0 z-32 flex items-center justify-center p-2 sm:p-4">
+          <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setNpc(null)} />
+          <QuestDialog
+            className="relative w-[min(94vw,24rem)]"
+            giverName={npc.name}
+            questId={npc.id.startsWith("quest:") ? npc.id.slice("quest:".length) : npc.id}
+            onClose={() => setNpc(null)}
           />
         </div>
       )}

@@ -11,6 +11,7 @@ import type { CombatSystem } from "../combat/combatSystem";
 import type { LightSourceRegistry } from "../systems/LightSourceRegistry";
 import type { LightingSystem } from "../systems/LightingSystem";
 import type { Enemy } from "../entities/enemy";
+import { getQuestSystem, QUEST_UPDATE_EVENT } from "../gameState/quests";
 
 /**
  * Sites manager (overhaul M3, §2g) — turns the pure-data Site list from
@@ -86,6 +87,9 @@ export class SiteManager {
   /** Spawned practice dummies (removed via CombatSystem.remove on rebuild). */
   private dummies: Enemy[] = [];
 
+  /** The quest-giver's bobbing "!" beacons (hidden while a quest is held). */
+  private questBangs: Phaser.GameObjects.Text[] = [];
+
   /** Portal object data (first portal found; M3 has exactly one). */
   private portal: { tx: number; tz: number; x: number; y: number } | null = null;
   /** Re-trigger guard: true while the hero stands on the portal tile. */
@@ -98,7 +102,16 @@ export class SiteManager {
     this.scene = scene;
     this.sites = sites;
     this.opts = opts;
+    // Quest beacons follow the quest slot: the elder's "!" hides the moment a
+    // quest is accepted and returns when the slot clears (New Game / load).
+    window.addEventListener(QUEST_UPDATE_EVENT, this.onQuestUpdate);
   }
+
+  /** Sync every quest-giver beacon with the current quest slot state. */
+  private onQuestUpdate = (): void => {
+    const held = getQuestSystem().active !== null;
+    for (const bang of this.questBangs) bang.setVisible(!held);
+  };
 
   // --- Queries the engine consults (terrain / combat / scene) ----------------
 
@@ -218,6 +231,9 @@ export class SiteManager {
     }
 
     this._ready = true;
+    // Sync fresh beacons with the current quest slot (a restored save may
+    // already carry an accepted quest — the "!" should not greet them).
+    this.onQuestUpdate();
   }
 
   /**
@@ -239,6 +255,7 @@ export class SiteManager {
     this.objects.length = 0;
     this.labels.length = 0;
     this.interactives.length = 0;
+    this.questBangs.length = 0;
     this.portal = null;
     this._portalArmed = true;
     this.opts.pointLights.detach(PORTAL_LIGHT_KEY);
@@ -247,6 +264,7 @@ export class SiteManager {
 
   /** Full disposal (scene destroy). */
   public destroy(): void {
+    window.removeEventListener(QUEST_UPDATE_EVENT, this.onQuestUpdate);
     this.teardown();
   }
 
@@ -477,6 +495,7 @@ export class SiteManager {
         .setOrigin(0.5)
         .setDepth(12);
       this.track(bang);
+      this.questBangs.push(bang);
       this.scene.tweens.add({
         targets: bang,
         y: y - 36,

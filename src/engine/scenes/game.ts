@@ -40,6 +40,7 @@ import type { ItemDef } from "../items/item";
 import { SiteManager } from "../world/SiteManager";
 import { generateSites } from "../world/sites";
 import { getTownState } from "../gameState/townState";
+import { getQuestSystem } from "../gameState/quests";
 
 /**
  * Fold every equipped item's bonuses into one ItemBonuses block (the shape the
@@ -263,10 +264,12 @@ export class GameScene extends Phaser.Scene {
     // set once here, consumed by every tile the terrain system paints.
     if (this.lighting.active) this.terrain.tilePipeline = "Light2D";
 
-    // Drive the combat loop every frame (enemy chase/strike/reap/loot). Fires a
-    // "hit" flourish when an enemy dies via the onKill callback below.
-    this.combat = new CombatSystem(this, this.player, this.effects, () => {
+    // Drive the combat loop every frame (enemy chase/strike/reap/loot). The
+    // kill hook fires the hit flourish and feeds the slain flavor to the quest
+    // system (M3b — "cull the rats" and future kill objectives).
+    this.combat = new CombatSystem(this, this.player, this.effects, (enemy) => {
       if (this.audio.enabled) this.audio.onSfx("hit");
+      getQuestSystem().notifyKill(enemy.getFlavorKey());
     });
     // XP is banked by the combat system on every kill; a level-up fires this
     // flourish (the XP itself needs no scene-side handling).
@@ -1132,6 +1135,8 @@ export class GameScene extends Phaser.Scene {
       clock: { day: this.lighting.dayCount, hour: this.lighting.hour },
       // Overhaul M3: the run's starting town travels with the save.
       site: getTownState().snapshot(),
+      // Overhaul M3b: the active quest (one slot) travels with the save.
+      quest: getQuestSystem().exportPayload(),
     };
     const thumbnail = this.captureThumbnail();
     const rec = detail.overwriteId
@@ -1179,6 +1184,9 @@ export class GameScene extends Phaser.Scene {
     this.gameManager.floor = Math.max(0, Math.floor(d.floor ?? 0));
     this.combat.floor = this.gameManager.floor;
     this.combat.setKills(d.kills ?? 0);
+    // Quest state (overhaul M3b): restore the single quest slot (a save from
+    // before M3b carries no quest field — that simply clears the slot).
+    getQuestSystem().applyPayload(d.quest);
     // Site state (overhaul M3): a save carries its town. Restore it, and
     // rebuild the world's sites only when it differs from the current town
     // (legacy saves without a site simply keep the world they land in).

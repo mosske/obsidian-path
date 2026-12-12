@@ -5,6 +5,7 @@ import type { CombatSystem } from "../combat/combatSystem";
 import { captureBuild } from "../gameState/buildSnapshot";
 import type { CharacterPayload } from "../gameState/character";
 import type { InventoryPayload } from "../gameState/inventory";
+import type { QuestPayload } from "../gameState/quests";
 
 /** A fully-serialized player build snapshot, persisted alongside a run record. */
 export interface BuildSnapshot {
@@ -109,6 +110,11 @@ export interface SavePayload {
    * simply keep whatever town the current world had.
    */
   site?: { tx: number; tz: number; name: string };
+  /**
+   * Active quest slot (overhaul M3b, §2g): the single quest's id/progress/
+   * completion. Optional — saves from before M3b simply restore no quest.
+   */
+  quest?: QuestPayload;
 }
 
 /** One named save slot record. */

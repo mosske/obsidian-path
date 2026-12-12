@@ -11,6 +11,7 @@ import { useState } from "react";
 import { CharacterStore } from "@/engine/gameState/character";
 import { InventoryStore } from "@/engine/gameState/inventory";
 import { getTownState } from "@/engine/gameState/townState";
+import { getQuestSystem } from "@/engine/gameState/quests";
 
 export function TitleScreen({
   onNewGame,
@@ -39,6 +40,9 @@ export function TitleScreen({
     InventoryStore.getInstance().resetForNewGame();
     // Overhaul M3: a fresh world re-rolls the starting town on next boot.
     getTownState().resetTown();
+    // Overhaul M3b: a fresh run starts with no active quest (the elder's
+    // starter quest is re-offered on the first visit).
+    getQuestSystem().reset();
     setConfirmWipe(false);
     onNewGame();
   }
