@@ -47,7 +47,12 @@ function rand2(ix: number, iz: number, k: number): number {
  * grid cell. Exported so entities can share the constant without importing the
  * whole renderer.
  */
-export const TILE = 64;
+// The canonical tile-grid constant now lives in the dependency-free
+// src/engine/world/grid.ts (so pure site/town data can use it without
+// pulling phaser into React graphs); imported + re-exported here so the
+// many engine files that `import { TILE } from ".../terrain"` keep working.
+import { TILE } from "../world/grid";
+export { TILE };
 
 /**
  * Procedural pixel-art terrain renderer (Milestone 1 overhaul).
@@ -84,6 +89,15 @@ export class TerrainSystem {
    * forwards it to the persistent Graphics so ambient light reaches every tile.
    */
   private _tilePipeline: string | null = null;
+
+  /**
+   * Optional site override (overhaul M3): given a tile index, return a forced
+   * biome key (e.g. a town's paved ground) or null to fall through to the
+   * procedural noise biome. Assigned by the scene from the SiteManager so
+   * structured locations (tutorial glade, towns) read as built ground instead
+   * of whatever the noise happened to produce there.
+   */
+  public tileBiomeOverride?: (ix: number, iz: number) => string | null;
 
   /** Last painted grid anchor + viewport, so identical frames skip the repaint. */
   private lastAnchorX = Number.NaN;
@@ -141,7 +155,10 @@ export class TerrainSystem {
       for (let wy = y0; wy <= y1; wy += t) {
         const ix = Math.round(wx / t);
         const iz = Math.round(wy / t);
-        const biome = getBiome(biomeAt(wx + t / 2, wy + t / 2));
+        // Site override first (M3): structured ground (town/tutorial) wins over
+        // the procedural noise biome; null falls through to the natural world.
+        const forced = this.tileBiomeOverride?.(ix, iz);
+        const biome = getBiome(forced ?? biomeAt(wx + t / 2, wy + t / 2));
         if (!biome) continue; // defensive: never happens with the current table
         this.drawTile(g, wx, wy, biome, ix, iz);
 

@@ -10,6 +10,7 @@
 import { useState } from "react";
 import { CharacterStore } from "@/engine/gameState/character";
 import { InventoryStore } from "@/engine/gameState/inventory";
+import { getTownState } from "@/engine/gameState/townState";
 
 export function TitleScreen({
   onNewGame,
@@ -36,6 +37,8 @@ export function TitleScreen({
   function confirmNewGame(): void {
     CharacterStore.getInstance().resetForNewGame();
     InventoryStore.getInstance().resetForNewGame();
+    // Overhaul M3: a fresh world re-rolls the starting town on next boot.
+    getTownState().resetTown();
     setConfirmWipe(false);
     onNewGame();
   }

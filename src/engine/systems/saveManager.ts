@@ -103,6 +103,12 @@ export interface SavePayload {
   y: number;
   /** Exact world clock (day + hour) so the time of day is restored. */
   clock: WorldClock;
+  /**
+   * Starting-town site state (overhaul M3, §2g): the town's center tile +
+   * name, so a load restores the same town. Optional — saves from before M3
+   * simply keep whatever town the current world had.
+   */
+  site?: { tx: number; tz: number; name: string };
 }
 
 /** One named save slot record. */

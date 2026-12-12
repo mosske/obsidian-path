@@ -58,6 +58,8 @@ export const BIOMES: Record<string, BiomeDef> = {
   snow: { key: "snow", name: "Snowfield", color: "#dde7ee", detail: "#c8d9e6", prop: "sparkle", propDensity: 0.24 },
   mountain: { key: "mountain", name: "Mountains", color: "#7c786c", detail: "#69665a", prop: "rock", propDensity: 0.18 },
   marsh: { key: "marsh", name: "Marsh", color: "#5a6d45", detail: "#49593a", prop: "reeds", propDensity: 0.26 },
+  // --- Built ground (only reached via a site override, never from noise) ----
+  town: { key: "town", name: "Town", color: "#8a8578", detail: "#7a756a", prop: "none", propDensity: 0 },
   // --- Veil-corrupted pockets (rare, unnatural) ----------------------------
   obsidian: { key: "obsidian", name: "Obsidian Wastes", color: "#16161b", detail: "#241f33", prop: "none", propDensity: 0, veil: true },
   ember: { key: "ember", name: "Ember Hollow", color: "#2e1713", detail: "#47201a", prop: "none", propDensity: 0, veil: true },

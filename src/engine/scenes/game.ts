@@ -37,6 +37,9 @@ import { WardenManager } from "../gameState/wardens";
 import { Boss, BossDef } from "../entities/boss";
 import { STARTING_GEAR, ITEMS } from "../items/item";
 import type { ItemDef } from "../items/item";
+import { SiteManager } from "../world/SiteManager";
+import { generateSites } from "../world/sites";
+import { getTownState } from "../gameState/townState";
 
 /**
  * Fold every equipped item's bonuses into one ItemBonuses block (the shape the
@@ -88,6 +91,13 @@ export class GameScene extends Phaser.Scene {
   private effects!: EffectSystem;
   private touch!: TouchInput;
   private gameManager!: GameManager;
+  /**
+   * Sites (overhaul M3): the tutorial glade + the run's starting town. Built
+   * in create() once the CombatSystem exists (dummies spawn through it), and
+   * consulted by the terrain override, the combat safe-zone/biome seams, and
+   * the respawn/portal logic below.
+   */
+  private siteManager?: SiteManager;
   /** Death-beat overlay text (created in create()). */
   private deathText!: Phaser.GameObjects.Text;
   /**
@@ -233,7 +243,9 @@ export class GameScene extends Phaser.Scene {
     );
 
     this.player = new Player(this, { x: 0, y: 0, effects: this.effects });
-    await this.player.init({ x: size.w / 2, y: size.h / 2 });
+    // New runs spawn at the world origin — the tutorial glade's center (M3).
+    // Loaded saves re-seat the hero through applySave() instead.
+    await this.player.init({ x: 0, y: 0 });
     // The player is a world object: ambient light (and later equipment/torch
     // point lights) affect them. HUD chrome and overlays stay unlit.
     this.lighting.lightify(this.player.spriteObject);
@@ -242,6 +254,11 @@ export class GameScene extends Phaser.Scene {
     // plain scene-bound system (NOT a standalone Phaser.Scene — those are only
     // booted by the Phaser manager and have no display list of their own).
     this.terrain = new TerrainSystem(this);
+    // Site ground override (overhaul M3): tiles inside a site render the
+    // site's forced biome (town/plains) instead of the noise map. The
+    // manager is assigned a few lines below; the closure reads it live.
+    this.terrain.tileBiomeOverride = (ix, iz) =>
+      this.siteManager ? this.siteManager.biomeAtTile(ix, iz) : null;
     // Ambient light (Phase A) reaches the ground through the Light2D pipeline;
     // set once here, consumed by every tile the terrain system paints.
     if (this.lighting.active) this.terrain.tilePipeline = "Light2D";
@@ -262,6 +279,30 @@ export class GameScene extends Phaser.Scene {
       this.attachEnemyLights(enemy);
     };
     this.combat.onDespawn = (enemy) => this.detachEnemyLights(enemy);
+
+    // Sites (overhaul M3): the tutorial glade + this run's starting town.
+    // Built after combat exists (the practice dummies spawn through it) and
+    // BEFORE the first encounter spawn, so the safe-zone predicate already
+    // suppresses packs on the glade and in town.
+    const gm = getInstance();
+    this.gameManager = gm;
+    const town = getTownState().ensureTown();
+    const siteManager = new SiteManager(this, generateSites(town, town.name), {
+      combat: this.combat,
+      pointLights: this.pointLights,
+      lighting: this.lighting,
+      onPortalStep: () => this.travelToTown(),
+      invalidateLight: (key) => this.occlusion?.invalidate(key),
+    });
+    this.siteManager = siteManager;
+    // The combat system consults the sites for two seams: safe ground fields
+    // no encounters, and site ground wins over the noise biome (so a town
+    // sitting on Veil-colored noise never spawns horrors or ticks harshness).
+    this.combat.setSafeZoneCheck((x, y) => siteManager.isSafe(x, y));
+    this.combat.setBiomeOverride((x, y) => siteManager.biomeAt(x, y));
+    await this.siteManager.build();
+    this.events.on("destroy", () => this.siteManager?.destroy());
+
     await this.combat.spawnNearPlayer();
 
     // Turn loop (overhaul M1): the director owns the phase machine — the
@@ -408,6 +449,11 @@ export class GameScene extends Phaser.Scene {
     // else — persistence, descend-deeper, pack re-spawn — lives in GameManager.
     const margin = 64;
     const onRespawn = (): { x: number; y: number } => {
+      // Site-aware respawn (overhaul M3): dying inside a site re-seats the
+      // hero at that site's anchor (glade center / town gate) instead of
+      // scattering them into the wild.
+      const anchor = this.siteManager?.respawnAnchor(this.player.x, this.player.y);
+      if (anchor) return anchor;
       let x = 0;
       let y = 0;
       for (let tries = 0; tries < 16 && Math.hypot(x - this.player.x, y - this.player.y) < this.tile * 0.5 + margin; tries++) {
@@ -417,9 +463,8 @@ export class GameScene extends Phaser.Scene {
       return { x: Math.round(x), y: Math.round(y) };
     };
 
-    // Use the shared singleton so the React HUD can poll live state.
-    this.gameManager = getInstance();
-    // Pass the run's inventory reader so recordDeath() can snapshot the build.
+    // Bind the run's systems (the singleton was assigned during site setup)
+    // so recordDeath() can snapshot the build.
     this.gameManager.bind(this.player, this.combat, onRespawn, InventoryStore.getInstance());
 
     // Death beat: the overlay offers explicit RESPAWN / MAIN MENU buttons
@@ -437,7 +482,12 @@ export class GameScene extends Phaser.Scene {
           : false;
         if (!onDeathButton) void this.gameManager.respawn();
       } else if (!pointer.wasTouch) {
-        this.submitAttack();
+        // Site objects (NPC tap zones) consume their own taps — a click on
+        // one must not also swing the sword (overhaul M3).
+        const onSiteObject = this.siteManager
+          ? this.input.hitTestPointer(pointer).some((o) => this.siteManager?.isInteractive(o))
+          : false;
+        if (!onSiteObject) this.submitAttack();
       }
     });
 
@@ -615,6 +665,10 @@ export class GameScene extends Phaser.Scene {
 
     // Reveal terrain beneath the player each frame.
     this.terrain.renderBiomeTiles(p.x, p.y);
+
+    // Sites (overhaul M3): proximity labels fade with distance, and stepping
+    // onto the portal tile fires the travel callback.
+    this.siteManager?.update(p);
 
     // Toggle the death overlay: refresh its floor readout and show while dead,
     // hide once respawned. Screen-space text, so re-center it on the viewport.
@@ -808,6 +862,7 @@ export class GameScene extends Phaser.Scene {
       obsidian: { color: 0x6a4fc0, radius: 300, intensity: 0.2 },
       ember: { color: 0xd94f3d, radius: 280, intensity: 0.18 },
       frost: { color: 0x6b9fd8, radius: 280, intensity: 0.18 },
+      town: { color: 0xd9b36c, radius: 260, intensity: 0.12 }, // warm hearth-glow
     };
     const tint = (biomeKey && tints[biomeKey]) || tints.obsidian;
     const phaseBoost =
@@ -899,6 +954,22 @@ export class GameScene extends Phaser.Scene {
     }).setOrigin(0.5).setDepth(12);
     t.setAlpha(1);
     this.tweens.add({ targets: t, y: this.player.y - 48, alpha: 0, duration: 600, onComplete: () => t.destroy() });
+  }
+
+  /**
+   * Portal travel (overhaul M3): the tutorial gate carries the hero to their
+   * starting town. A violet flash covers the cut; the camera snap-follows the
+   * player every frame, so re-seating them just inside the town's south gate
+   * is all the travel machinery needs. (One-way in M3a — the walk back through
+   * the wild is part of the journey; a town-to-town network arrives later.)
+   */
+  private travelToTown(): void {
+    if (!this.player || !this.siteManager) return;
+    const anchor = this.siteManager.townSpawnAnchor();
+    if (!anchor) return;
+    this.cameras.main.flash(280, 138, 92, 246); // violet shimmer
+    this.player.moveTo(anchor.x, anchor.y);
+    if (this.audio.enabled) this.audio.onSfx("fragment"); // reuse the reward chime
   }
 
   // --- Sleep & Wait (classic RPG rest system) ---------------------------------
@@ -1059,6 +1130,8 @@ export class GameScene extends Phaser.Scene {
       x: this.player.x,
       y: this.player.y,
       clock: { day: this.lighting.dayCount, hour: this.lighting.hour },
+      // Overhaul M3: the run's starting town travels with the save.
+      site: getTownState().snapshot(),
     };
     const thumbnail = this.captureThumbnail();
     const rec = detail.overwriteId
@@ -1106,6 +1179,18 @@ export class GameScene extends Phaser.Scene {
     this.gameManager.floor = Math.max(0, Math.floor(d.floor ?? 0));
     this.combat.floor = this.gameManager.floor;
     this.combat.setKills(d.kills ?? 0);
+    // Site state (overhaul M3): a save carries its town. Restore it, and
+    // rebuild the world's sites only when it differs from the current town
+    // (legacy saves without a site simply keep the world they land in).
+    if (d.site && Number.isFinite(d.site.tx) && Number.isFinite(d.site.tz)) {
+      const savedName = typeof d.site.name === "string" && d.site.name ? d.site.name : "Town";
+      const cur = getTownState().snapshot();
+      if (!cur || cur.tx !== d.site.tx || cur.tz !== d.site.tz || cur.name !== savedName) {
+        getTownState().setTown({ tx: d.site.tx, tz: d.site.tz }, savedName);
+        const town = getTownState().ensureTown();
+        await this.siteManager?.rebuild(generateSites(town, town.name));
+      }
+    }
     // Player: position, vitality, alive.
     this.player.moveTo(d.x ?? 0, d.y ?? 0);
     const maxV = Math.max(1, Math.round(d.maxVitality ?? this.player.maxVitality));

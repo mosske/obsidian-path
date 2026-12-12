@@ -31,9 +31,10 @@ export interface EnemyType {
   /**
    * Behavior flavor. "aggressive" monsters always close to melee range; "hunting"
    * animals flee the player's turn until provoked (player within provokeRadius),
-   * then turn aggressive.
+   * then turn aggressive. "passive" targets (tutorial dummies) never move or
+   * attack — they exist to be hit.
    */
-  behavior: "aggressive" | "hunting";
+  behavior: "aggressive" | "hunting" | "passive";
   /** px radius that provokes a hunting enemy to fight instead of flee. */
   provokeRadius: number;
   /**
@@ -158,6 +159,24 @@ export const ENEMY_TYPES: Record<string, EnemyType> = {
     behavior: "aggressive",
     provokeRadius: 0,
     palette: { body: 0x2a1f3d, accent: 0x8a5cf6 },
+  },
+  /**
+   * Straw practice dummy — tutorial ground only (overhaul M3). Passive: never
+   * moves, never strikes, awards no XP and drops nothing. High vitality so the
+   * player can practice several swings and dodges on one target.
+   */
+  dummy: {
+    key: "dummy",
+    name: "Training Dummy",
+    speed: 0,
+    maxVitality: 14,
+    xp: 0,
+    damage: 0,
+    hitRadius: 26,
+    attackInterval: 999,
+    behavior: "passive",
+    provokeRadius: 0,
+    palette: { body: 0xb99a5f, accent: 0x8a6f3d },
   },
 };
 

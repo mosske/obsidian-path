@@ -28,6 +28,7 @@ const BIOME_POOL: Record<string, string[]> = {
   obsidian: ["wraith", "brute", "boar"], // Veil wastes: shadowy undead + corrupted beasts
   ember: ["imp", "cultist"], // hot hollows: quick fire imps + cultists
   frost: ["frostWight", "wolf"], // cold reach: slow ice wights + wolves
+  town: [], // built ground (overhaul M3): nothing spawns inside safe sites
 };
 
 /** 8 neighbour offsets (tile steps) used to find a shore when standing in water. */
@@ -98,6 +99,23 @@ export class CombatSystem {
   /** Optional despawn callback (scene-owned): fired immediately before an enemy is destroyed. */
   public onDespawn?: (enemy: Enemy) => void;
 
+  /**
+   * Optional safe-zone predicate (scene-owned, overhaul M3): when it returns
+   * true for a world position, no natural encounters spawn there — the
+   * tutorial glade and the starting town are safe ground.
+   */
+  private safeZoneCheck?: (x: number, y: number) => boolean;
+
+  /** Register the safe-zone predicate (tutorial/town site rects). */
+  public setSafeZoneCheck(fn: (x: number, y: number) => boolean): void {
+    this.safeZoneCheck = fn;
+  }
+
+  /** True when the given world position sits inside a safe site (or none is wired). */
+  private isSafeAt(x: number, y: number): boolean {
+    return this.safeZoneCheck ? this.safeZoneCheck(x, y) : false;
+  }
+
   constructor(
     private readonly scene: Scene,
     private readonly player: Player,
@@ -131,9 +149,23 @@ export class CombatSystem {
     this.nightMult = Math.max(0.5, mult);
   }
 
-  /** Biome key at a world coordinate — the terrain an encounter spawns from. */
+  /** Biome key at a world coordinate — the terrain an encounter spawns from.
+   *  Site-aware (overhaul M3): when a biome override is wired (the tutorial
+   *  glade / town force their ground biome), sites win over the noise map. */
   public biomeAt(x: number, y: number): string | undefined {
-    return solveBiomeAt(x, y);
+    const forced = this.biomeOverride?.(x, y);
+    return forced ?? solveBiomeAt(x, y);
+  }
+
+  /**
+   * Optional biome override (scene-owned, overhaul M3): site ground that wins
+   * over the noise biome for encounters, harshness, wardens, and glow tints.
+   */
+  private biomeOverride?: (x: number, y: number) => string | null;
+
+  /** Register the site-aware biome override (SiteManager.biomeAt). */
+  public setBiomeOverride(fn: (x: number, y: number) => string | null): void {
+    this.biomeOverride = fn;
   }
 
   /** How many enemies to field this floor (capped so packs stay readable). */
@@ -149,9 +181,11 @@ export class CombatSystem {
   /**
    * Resolve the flavor pool for a spawn point: the biome's pool, or the
    * nearest shore's pool when standing in deep water (water itself is a
-   * safe harbor — nothing spawns there).
+   * safe harbor — nothing spawns there). Safe sites (tutorial glade, town)
+   * always resolve to an empty pool — no natural encounters inside them.
    */
   private poolFor(x: number, y: number): string[] {
+    if (this.isSafeAt(x, y)) return [];
     const pool = BIOME_POOL[solveBiomeAt(x, y)] ?? [];
     if (pool.length > 0) return pool;
     for (const [ox, oy] of SHORE_SCAN) {
@@ -177,6 +211,18 @@ export class CombatSystem {
       e.destroy();
     }
     this.enemies = [];
+  }
+
+  /**
+   * Remove one specific enemy without any death payoff (no loot, XP, or kill
+   * count) — used when a site rebuild tears down its practice dummies.
+   */
+  public remove(enemy: Enemy): void {
+    const i = this.enemies.indexOf(enemy);
+    if (i === -1) return;
+    this.onDespawn?.(enemy);
+    enemy.destroy();
+    this.enemies.splice(i, 1);
   }
 
   /**
@@ -243,6 +289,11 @@ export class CombatSystem {
       onDone();
       return;
     }
+    // Passive targets (tutorial dummies) never act — their turn is a free pass.
+    if (enemy.behavior === "passive") {
+      onDone();
+      return;
+    }
     const dx = this.player.x - enemy.x;
     const dy = this.player.y - enemy.y;
     const dist = Math.hypot(dx, dy);
@@ -261,9 +312,10 @@ export class CombatSystem {
     enemy.stepToward(this.player.x, this.player.y, TURN_STEP_MS, onDone);
   }
 
-  /** Number of enemies currently alive — feeds the Threats HUD stat. */
+  /** Number of *threatening* enemies currently alive — feeds the Threats HUD stat.
+   *  Passive targets (training dummies) don't count as threats. */
   public get aliveCount(): number {
-    return this.enemies.length;
+    return this.enemies.filter((e) => e.isAlive && e.behavior !== "passive").length;
   }
 
   /** Total enemies destroyed across the current run. */
@@ -284,8 +336,6 @@ export class CombatSystem {
         ? TOUGH_FLAVORS[Math.floor(Math.random() * TOUGH_FLAVORS.length)]
         : pickEnemyKey(pool);
     const type = ENEMY_TYPES[key] ?? ENEMY_TYPES.wraith;
-    // Escalating depth: scale this foe's vitality by its floor's depth band.
-    const s = this.depthScale(this.floor);
 
     // Spread the new member slightly off-center so packs don't stack on one tile.
     const angle = Math.random() * Math.PI * 2;
@@ -293,16 +343,50 @@ export class CombatSystem {
     const x = this.player.x + Math.cos(angle) * dist;
     const y = this.player.y + Math.sin(angle) * dist;
 
+    // Escalating depth: scale this foe's vitality by its floor's depth band.
+    await this.place(type, x, y, this.depthScale(this.floor).vitality);
+  }
+
+  /**
+   * Spawn a specific enemy flavor at an explicit world position (overhaul M3:
+   * tutorial dummies, scripted encounters). No pool roll, no tough-flavor
+   * bias, and no depth scaling — the caller owns placement and balance.
+   * Refuses hostile placements inside safe sites.
+   */
+  public async spawnAt(key: string, x: number, y: number): Promise<Enemy | null> {
+    const type = ENEMY_TYPES[key];
+    if (!type) return null;
+    if (type.behavior !== "passive" && this.isSafeAt(x, y)) return null;
+    return this.place(type, x, y, 1);
+  }
+
+  /**
+   * Shared spawn pipeline: build the entity, bake its texture, wire the
+   * strike callback (hostiles only), apply the vitality multiplier, and
+   * register it for the turn loop + reap pass.
+   */
+  private async place(
+    type: (typeof ENEMY_TYPES)[string],
+    x: number,
+    y: number,
+    vitalityMult: number,
+  ): Promise<Enemy> {
     const enemy = new Enemy(this.scene, type);
     await enemy.init({ x, y });
     enemy.setTarget(this.player);
     // Strike damage is computed at strike time (depth band + live night bias).
-    enemy.setOnStrike(() => this.damagePlayer(this.strikeDamage(type)));
-    if (enemy.vitality !== type.maxVitality) {
-      enemy.vitality = Math.round(type.maxVitality * s.vitality);
+    // Passive targets never strike, so they get no callback at all.
+    if (type.behavior !== "passive") {
+      enemy.setOnStrike(() => this.damagePlayer(this.strikeDamage(type)));
+    }
+    // Depth scaling applies to fresh spawns (full-vitality foes only).
+    const scaled = Math.round(type.maxVitality * vitalityMult);
+    if (enemy.vitality === type.maxVitality && scaled !== type.maxVitality) {
+      enemy.vitality = scaled;
     }
     this.onSpawn?.(enemy);
     this.enemies.push(enemy);
+    return enemy;
   }
 
   /** Depth band + night bias -> the damage this foe's blow lands for. */

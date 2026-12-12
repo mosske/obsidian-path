@@ -8,7 +8,7 @@ design, or progress changes so future sessions pick up exactly where we left off
 - **Genre:** Top-down retro procedural roguelite (dark, atmospheric descent/exploration)
 - **Platform:** Web — Progressive Web App (PWA), runs in any modern browser
 - **Engine/Framework:** Phaser 3.80 for the game runtime; Next.js 15 (App Router) as the app shell + Tailwind CSS for HUD/overlays
-- **Status:** Pre-production — **turn-based RPG overhaul** (§2g): M1 (viewport lock + pixel art + turn-based core) **shipped**; M2 (title screen + multi-slot save/load) **shipped**; M3 (tutorial → portal → random town + starter quest) next.
+- **Status:** Pre-production — **turn-based RPG overhaul** (§2g): M1 (viewport lock + pixel art + turn-based core) **shipped**; M2 (title screen + multi-slot save/load) **shipped**; M3a (sites: tutorial glade + portal + random town + safe spawning) **shipped**; M3b (vendor shop + quest giver + starter quest) next.
 
 ## 2. Design Pillars (LOCKED IN with player — 2025 revision)
 1. **Split aesthetic:** obsidian/black-glass is the FRAME — intro screens, menus, HUD chrome, and the Veil-corrupted zones. The WORLD itself is naturalistic and standard per biome (greens for plains/forest/jungle, sands for beach/desert, whites/light-greys/light-blue for snow, greys/browns + green grass for mountains, blues/greens for water, browns/greys + green plants for mud/marsh, tile/stone/wood pavements + brighter carpets/rugs for towns & indoors).
@@ -163,14 +163,74 @@ Male/Female choice at start (FIXED thereafter) + swappable visuals (hair, face, 
   (`/` prerenders the title shell — still zero engine code on the server).
 
 ### Milestone 3 — Tutorial → Portal → random starting town + starter quest
-- **Tutorial** area: short scripted ground (practice targets, hint banners for
-  move/attack/wait) ending at a glowing **Portal**.
-- **Portal** transports the player to a **random safe starting town**: walled/fenced
-  hamlet (houses, well, props) at a random world location, with starting gold,
-  a **vendor** (buy basic weapons/armor/potions), and a **quest giver**.
-- **Starter quest** (e.g. exterminate rats in the outskirts / collect firewood):
-  minimal `QuestSystem` slice — one tracked objective, HUD progress, XP + gold reward.
-  The full quest log / maps / living-world evolution remain §2e's future phases.
+Split into two commits (sequencing rule below):
+
+#### M3a — Sites system: tutorial glade + portal + random town + safe spawning — ✅ IMPLEMENTED
+- **Tutorial area**: 19×19 safe glade at the world origin — hint banners for
+  move/attack/dodge, three **passive practice dummies** (high HP, no XP/drops,
+  never act), and a glowing **portal** at the north edge.
+- **Portal** transports the player (violet flash + re-seat) to a **random safe
+  starting town**: 15×15 fenced hamlet (south gate, 5 pixel-art houses, central
+  well, vendor + quest-giver NPCs) placed on a random buildable tile 24–64
+  tiles out, one of 8 curated names.
+- **Starter quest** (e.g. exterminate rats in the outskirts): minimal `QuestSystem`
+  slice — one tracked objective, HUD progress, XP + gold reward. The full quest
+  log / maps / living-world evolution remain §2e's future phases. *(M3b — next.)*
+
+**M3a implementation notes (shipped):**
+- **Pure site data** (`engine/world/sites.ts`, dependency-free apart from the
+  grid constant + biome noise): `Site`/`SiteObject` model, `pickTownTile()`
+  (random bearing, spiral scan until noise resolves to plains/forest/beach/
+  desert), `makeTutorialSite`/`makeTownSite`/`generateSites`, tile↔world
+  helpers. `TILE` moved to `engine/world/grid.ts` (re-exported from terrain.ts)
+  so pure data stays out of React/SSR graphs.
+- **Phaser-free town state** (`engine/gameState/townState.ts` singleton):
+  town tile + name chosen once per new world, persisted across saves and scene
+  restarts; New Game (`TitleScreen.confirmNewGame`) re-rolls it. Kept outside
+  `GameManager` so the statically-imported title screen never pulls phaser
+  into the SSR graph (GameUI stays behind the ssr:false dynamic boundary).
+- **SiteManager** (`engine/world/SiteManager.ts`, scene-bound): builds the
+  props as pixel-art Graphics routed through the Light2D pipeline (houses,
+  well, fence segments, obsidian portal pillars + pulsing violet glow + a
+  registered flickering point light); proximity-faded labels (sign text, NPC
+  names, portal caption — stay unlit for crispness); dummies spawned through
+  `CombatSystem.spawnAt("dummy", …)`; NPC tap zones dispatch the decoupled
+  `obsidian-interact` window event (M3b's shop/quest dialogs will subscribe);
+  `biomeAtTile`/`biomeAt`/`isSafe`/`respawnAnchor`/`townSpawnAnchor` queries;
+  `rebuild()` swaps the whole site list when a save restores another town.
+  Props are decorative in M3a — the world has no collision yet (interiors
+  milestone brings solidity).
+- **Terrain override** (`terrain.tileBiomeOverride` hook): site tiles render
+  their forced biome (town ground `#8a8578`, 12th biome entry) instead of
+  noise — a town on Veil-colored noise still reads as a town.
+- **Safe zones + site-aware biome** (`combatSystem`): `setSafeZoneCheck`
+  suppresses packs inside sites (tutorial + town); `setBiomeOverride` makes
+  site ground win over noise for encounters, harshness, wardens, and glow
+  tints (town gets a warm hearth-glow zone tint). Also fixed a latent bug:
+  depth-band vitality scaling was gated behind an always-false condition and
+  never applied — now applied to fresh spawns via the shared `place()` helper.
+  `Enemy` gained `behavior: "passive"` + the `dummy` flavor; passive foes get
+  no strike callback, free-pass their turn, and don't count as HUD threats.
+  `CombatSystem.remove()` tears dummies down without death payoff (rebuilds).
+- **Scene wiring** (`scenes/game.ts`): new runs spawn at the glade center
+  (0,0); sites are built after combat exists and before the first pack spawn;
+  site-aware respawn (die in a site → re-seated at its anchor: glade center /
+  town gate); stepping on the portal fires `travelToTown()` (flash + `moveTo`
+  + shimmer chime — one-way in M3a, the walk back is part of the journey);
+  NPC taps don't also swing the sword (hit-test guard on the global pointer
+  handler); save payloads carry an additive optional `site` field
+  (`{tx, tz, name}` — legacy saves load unchanged and keep their world's town);
+  `applySave` restores/rebuilds the town only when it differs.
+- Runtime-verified: 25 pure-logic checks under node (site shapes, fence gate
+  gap, object counts, tile↔world round-trips, `pickTownTile` ×25 always lands
+  on buildable land, town-state semantics). Full-repo typecheck 0 errors;
+  `next build` green (`/` still prerenders without engine code).
+
+#### M3b — Vendor shop + quest giver + starter quest *(next)*
+- Vendor shop modal (React, buys weapons/armor/potions with CharacterStore
+  gold), quest-giver dialog, `QuestSystem` (one tracked objective: kill/collect
+  target + count, XP + gold reward), HUD quest tracker fed from the snapshot.
+- Starter quest: "cull the rats" (rats spawn naturally on the outskirts).
 
 **Sequencing rule:** each milestone = one commit (plan → implement → typecheck +
 `next build` green → PROJECT.md updated → push → Vercel green) before the next begins.
@@ -222,19 +282,24 @@ the-obsidian-path/
     │   │   └── SpriteManager.ts # texture/frame registry + bake helpers
     │   ├── entities/     # turn-based entity controllers
     │   │   ├── player.ts  # step/attack/dodge action API, pixel-art hero, vitality
-    │   │   ├── enemy.ts   # turn-based Enemy: isAlive/takeDamage, pixel-art sprite, eye-light data
+    │   │   ├── enemy.ts   # turn-based Enemy: isAlive/takeDamage, pixel-art sprite, eye-light data, passive dummy flavor
     │   │   ├── boss.ts    # boss stub (text-only visuals)
     │   │   └── TouchInput.ts # VISIBLE edge-trigger joystick + attack/dodge/bag buttons (touch-only)
     │   ├── combat/       # turn-based combat
-    │   │   ├── combatSystem.ts # biome→enemy pools, spawn/despawn hooks, XP, actEnemy
+    │   │   ├── combatSystem.ts # biome→enemy pools, safe-zone + biome-override seams, spawnAt/place, XP, actEnemy
     │   │   ├── turnDirector.ts # turn core: player action → resolve → enemy actions → player
     │   │   └── EffectSystem.ts # hit-stop, shake, flash, particles, dodge ghosts
     │   ├── scenes/
-    │   │   └── game.ts   # GameScene: camera snap-follow, turn plumbing, save/load/exit listeners
+    │   │   └── game.ts   # GameScene: camera snap-follow, turn plumbing, site wiring, save/load/exit listeners
+    │   ├── world/        # NEW (M3a): structured locations stamped on the procedural world
+    │   │   ├── grid.ts       # TILE constant (dependency-free; terrain.ts re-exports it)
+    │   │   ├── sites.ts      # pure Site/SiteObject data: tutorial glade + random town, pickTownTile
+    │   │   └── SiteManager.ts # props/labels/dummies/portal light, safe-zone + biome queries, NPC taps
     │   ├── items/
     │   │   └── item.ts   # ItemDef templates + ItemLight + ConsumableEffect (heal/buff)
     │   ├── gameState/    # run state, persistence, stores
     │   │   ├── gameManager.ts  # floor/vitality/kills + snapshot (incl. turn phase)
+    │   │   ├── townState.ts    # NEW (M3a): phaser-free starting-town singleton (tile + name)
     │   │   ├── character.ts    # CharacterStore: stats/XP/appearance + serialize/restore + resetForNewGame
     │   │   ├── inventory.ts    # InventoryStore: equip slots + consumables + serialize/restore
     │   │   ├── stats.ts        # 5 base stats, derived abilities, roles, XP/level, charisma helpers
@@ -244,9 +309,9 @@ the-obsidian-path/
     │   │   └── wardens.ts      # depth-band warden defs
     │   └── systems/      # terrain, lighting, time, persistence
     │       ├── noise.ts        # seeded simplex-noise (deterministic: height/moisture/temp/corruption)
-    │       ├── biomes.ts       # 11 naturalistic biomes + corruption solver
-    │       ├── terrain.ts      # TerrainSystem: pixel tiles + deterministic props, TILE export
-    │       ├── saveManager.ts  # legacy slot records + named-save API (obsidian-path.saves.v1)
+    │       ├── biomes.ts       # 12 biomes (11 natural + town ground) + corruption solver
+    │       ├── terrain.ts      # TerrainSystem: pixel tiles + deterministic props, tileBiomeOverride hook, TILE re-export
+    │       ├── saveManager.ts  # legacy slot records + named-save API (obsidian-path.saves.v1; additive `site` field)
     │       ├── LightingSystem.ts # SkyClock (40-min day) + ambient day/night controller
     │       ├── LightSourceRegistry.ts # key-addressed point lights: flicker + attach/detach
     │       ├── OcclusionSystem.ts # DDA raycast visibility polygons (SolidityProvider seam)
@@ -255,7 +320,7 @@ the-obsidian-path/
     │       ├── statusEffects.ts # biome harshness ticks + buffs
     │       └── AudioManager.ts # SFX synth (settings-gated)
     └── components/ui/    # Tailwind screens + HUD overlays
-        ├── TitleScreen.tsx     # NEW (M2): title branding + New Game / Load Game / Settings
+        ├── TitleScreen.tsx     # NEW (M2): title branding + New Game / Load Game / Settings (M3a: New Game re-rolls the town)
         ├── SettingsScreen.tsx  # NEW (M2): SFX toggle + credits
         ├── SaveLoadScreen.tsx  # NEW (M2): save/load list (thumbnails, newest-first, delete)
         ├── GameUI.tsx          # HUD: stats + clock chip + turn chip + death fork
@@ -268,6 +333,31 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **OVERHAUL M3a — Sites: tutorial glade + portal + random town + safe spawning (§2g)** — shipped:
+  pure site data layer (`world/sites.ts`: tutorial 19×19 glade at the origin with
+  hint signs + 3 passive dummies + north portal; 15×15 fenced town with south gate,
+  5 houses, well, vendor + quest-giver NPCs; `pickTownTile` spiral-scans for
+  buildable land 24–64 tiles out; 8 curated town names) on a new dependency-free
+  `TILE` constant (`world/grid.ts`, re-exported from terrain.ts); **phaser-free
+  town-state singleton** (`gameState/townState.ts` — New Game re-rolls the town;
+  kept outside GameManager so the statically-imported title screen never pulls
+  phaser into the SSR graph); **SiteManager** (pixel-art props through the Light2D
+  pipeline, proximity-faded unlit labels, obsidian portal + registered flickering
+  violet light, dummies spawned via `CombatSystem.spawnAt`, NPC tap zones
+  dispatching `obsidian-interact`, `rebuild()` for save-restored towns,
+  `respawnAnchor`/`townSpawnAnchor`); **terrain `tileBiomeOverride`** hook +
+  12th `town` ground biome (site ground beats noise everywhere: render,
+  encounters, harshness, wardens, glow); **combat seams** `setSafeZoneCheck`
+  (no packs in sites) + `setBiomeOverride` (site-aware biome) + `remove()`;
+  fixed a latent bug — depth-band vitality scaling was gated behind an
+  always-false condition and never applied (now via the shared `place()`
+  helper); `Enemy` passive behavior + `dummy` flavor (no strike callback, free
+  turn, not a HUD threat); scene wiring: origin spawn, site-aware respawn,
+  portal travel (violet flash + re-seat at the town gate), NPC-tap attack
+  guard, additive optional `site` save field (legacy saves load unchanged;
+  `applySave` rebuilds only on a town mismatch). Runtime-verified: 25 pure-logic
+  checks under node (shapes, gate gap, tile↔world, pickTownTile ×25 on land,
+  town-state semantics). Full-repo typecheck 0 errors; `next build` green.
 - [x] **OVERHAUL M2 — Title screen + local multi-slot Save/Load (§2g)** — shipped:
   app now launches into a **Title Screen** (`TitleScreen.tsx`: branding + New Game /
   Load Game / Settings) instead of dropping straight into the world; New Game routes
