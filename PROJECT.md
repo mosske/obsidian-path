@@ -271,6 +271,65 @@ Split into two commits (sequencing rule below):
 **Sequencing rule:** each milestone = one commit (plan → implement → typecheck +
 `next build` green → PROJECT.md updated → push → Vercel green) before the next begins.
 
+## 2h. Phone Playtest Upgrade Pass (player direction — 2026; THE active plan)
+
+Playtested on a Samsung Galaxy Z Fold: tutorial, portal, town, "Cull the Rats"
+quest, Bram's shop, Paper Doll, and Inventory all work. Three upgrade groups
+follow, shipped as clean verified milestones (M4 → M7), each one commit per the
+sequencing rule above. Player is phone-only (no browser automation in sandbox) —
+verification is `npm run typecheck` + `next build` green + deployed-bundle string
+checks, then the player re-tests on device.
+
+### Milestone 4 — Smart tap/swipe controls + targeted combat + modal input lock
+- **4-way D-pad** (replaces the virtual joystick): discrete up/down/left/right
+  buttons, hold-to-step, plus **swipe gestures** (swipe up/down/left/right on the
+  world = step that way). Tap and swipe are disambiguated by movement distance +
+  dwell time; D-pad/button hit-zones take priority over world gestures.
+- **Smart taps** (screen → world → tile): tap **floor** → A* path-find & auto-walk
+  (turn-locked, one tile per player action, cancelled by any manual input); tap
+  **enemy** → auto-engage (approach until in reach, then attack — melee or ranged);
+  tap **NPC/site object** → open its dialog (shop / quest / sign).
+- **Ranged combat, unlimited ammo**: weapons gain `attackKind: "melee" | "ranged"`
+  + a projectile flavor; ranged weapons fire a tweened projectile at the target
+  (in range, not necessarily adjacent) and deal damage on impact. New ranged
+  weapons added (bow → arrow, magic bow → magic arrow, ember staff → fireball,
+  stormcaller → chain lightning). No ammo counter — every attack is unlimited.
+- **Modal input lock**: a shared engine-side `uiInput` gate (enabled by default)
+  that `GameUI` flips off while any modal (Paper Doll / Inventory / Shop / Quest /
+  Rest / Save) is open; both the scene pointer handler and `TouchInput` ignore
+  world input while it's off, and modals get a full-screen pointer-catching
+  backdrop so taps can never reach NPCs or the world underneath.
+
+### Milestone 5 — Paper-doll gear cycling + equipped-gear visuals
+- **Draw equipped gear on the doll**: the Paper Doll sprite visibly renders the
+  equipped weapon / armor / helm (and helm shape), re-baked from the live
+  `Appearance` + equipped items.
+- **Tap-to-cycle slots**: tapping an equipment slot on the Paper Doll cycles
+  through the owned items for that slot (e.g. Leather Cap ↔ Iron Helm), equipping
+  the next one; the HUD/inventory reflect the change immediately.
+
+### Milestone 6 — Solidity, rivers & mountains + minimap/wayfinding
+- **Solidity grid** (the `OcclusionSystem.SolidityProvider` seam + a shared pure
+  `world/solidity.ts`): trees / rocks / cacti / fences / house walls / wells and
+  **deep water / mountains** become impassable; A* pathfinding respects it, so
+  tap-to-move routes around obstacles.
+- **Rivers & mountains**: a seeded river field carves winding rivers with a depth
+  gradient (shallow = wadeable, deep = impassable unless a ford/bridge); mountains
+  are crossable only via passes/paths. Terrain shading reflects depth (darker =
+  deeper).
+- **Minimap + quest wayfinding**: a downsampled tile minimap in the HUD with a
+  quest/target indicator (e.g. points toward the rats in the outskirts / back to
+  town) and edge guide arrows when the target is off-screen, so players can't get
+  lost leaving town.
+
+### Milestone 7 — Ultima/Tibia art pass + NPC sizing + enterable interiors
+- **Art pass**: terrain, props, NPCs, and monsters move away from boxy
+  placeholders toward richer Ultima/Tibia-inspired pixel art (outlined sprites,
+  shading, per-biome props).
+- **NPC sizing**: site NPCs drawn at the same scale as the player.
+- **Buildings**: realistically scaled relative to characters; **enterable,
+  furnished interiors** (tap a door → interior scene with furniture, exit back out).
+
 ## 3. Core Mechanics (implemented)
 - **Step 1 — Player & input** (`entities/player.ts`): asset-free procedural sprite, 8-dir WASD+arrow movement via Phaser's active-keyboard API; orthographic camera follows the player each frame.
 - **Step 2 — Noise → Biome terrain** (`systems/noise.ts`, `biomes.ts`, `terrain.ts`): per-tile height noise samples map to obsidian/ember/frost biomes and paint colored tiles around the player every frame.
