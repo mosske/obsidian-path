@@ -115,9 +115,12 @@ export class SiteManager {
     window.addEventListener(QUEST_UPDATE_EVENT, this.onQuestUpdate);
   }
 
-  /** Sync every quest-giver beacon with the current quest slot state. */
+  /** Sync every quest-giver beacon with the current quest journal state. */
   private onQuestUpdate = (): void => {
-    const held = getQuestSystem().active !== null;
+    // Hide the "!" while the journal holds any live (tracked) quest — the
+    // elder has nothing new to push. Completed-only journals re-show it so
+    // the giver can offer a follow-up / thank-you (Part A, §2i A4).
+    const held = getQuestSystem().hasTracked();
     for (const bang of this.questBangs) bang.setVisible(!held);
   };
 

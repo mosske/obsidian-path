@@ -2,7 +2,7 @@ import * as Phaser from "phaser";
 import { Player } from "../entities/player";
 import type { Enemy } from "../entities/enemy";
 import { TouchInput } from "../entities/TouchInput";
-import { TerrainSystem } from "../systems/terrain";
+import { TerrainSystem, TILE } from "../systems/terrain";
 import { CombatSystem } from "../combat/combatSystem";
 import { EffectSystem } from "../combat/EffectSystem";
 import { TurnDirector, TURN_STEP_MS, TURN_ENEMY_BEAT_MS } from "../combat/turnDirector";
@@ -116,6 +116,8 @@ export class GameScene extends Phaser.Scene {
   private _minimapMs = 0;
   /** Monotonic frame stamp so the HUD skips redundant repaints. */
   private _minimapStamp = 0;
+  /** Quest-target top-up throttle (Part A, §2i A4). */
+  private _questTargetMs = 0;
   /** Death-beat overlay text (created in create()). */
   private deathText!: Phaser.GameObjects.Text;
   /**
@@ -458,11 +460,12 @@ export class GameScene extends Phaser.Scene {
       };
     });
 
-    // On-screen touch controls (Milestone 4, §2h): a 4-way D-pad (bottom-left),
-    // swipe-to-step + tap-to-target gestures across the world, and three action
-    // buttons (bottom-right). Decoupled from movement so keyboard and touch
-    // coexist on desktop; only touch drives input on mobile. Anchors auto-scale
-    // to the viewport, so they never clip across portrait/landscape phones.
+    // On-screen touch controls (Milestone 4, §2h; Part A §2i): a compact 4-way
+    // D-pad (bottom-left, hideable via Settings → "Show D-pad"), swipe-to-step +
+    // tap-to-target gestures across the world, and two action buttons
+    // (bottom-right). The old third bag/padlock button was removed — the React
+    // hotbar owns Inventory. Decoupled from movement so keyboard and touch
+    // coexist on desktop; only touch drives input on mobile.
     this.touch = new TouchInput({
       // Turn-based: a D-pad tap / hold-repeat / swipe each fire ONE step through
       // the same submitStep the keyboard uses (the director drops off-turn calls).
@@ -471,10 +474,6 @@ export class GameScene extends Phaser.Scene {
       dodge: () => this.submitDodge(),
       // A world tap (open ground, not a control): route to move/engage/interact.
       worldTap: (pointer) => this.onWorldTap(pointer),
-      // Opening the panel is a React UI concern, so signal it via a decoupled
-      // event; page.tsx listens and flips its local open-state. Saving still
-      // works from the panel's Save button (engine-owned).
-      inventory: () => window.dispatchEvent(new CustomEvent("obsidian-inventory-toggle")),
     });
     this.touch.bind(this); // attach pointer listeners to THIS scene
     // Explicit teardown (M4): drop the D-pad/button graphics + pointer listeners
@@ -750,6 +749,11 @@ export class GameScene extends Phaser.Scene {
       this._minimapMs = 0;
       this.pushMinimapFrame();
     }
+
+    // Guaranteed quest-target upkeep (Part A, §2i A4): while an open kill
+    // quest's targets are scarce near the hero, top them up on the walkable
+    // outskirts so the minimap's gold wayfinding marker never goes dark.
+    this.ensureQuestTargets(delta);
 
     // Sites (overhaul M3): proximity labels fade with distance, and stepping
     // onto the portal tile fires the travel callback.
@@ -1202,6 +1206,52 @@ export class GameScene extends Phaser.Scene {
     return null;
   }
 
+  /**
+   * Guaranteed quest-target upkeep (Part A, §2i A4): while the active quest is
+   * an unfinished kill quest, keep at least QUEST_TARGET_MIN living copies of
+   * its target alive. Without this, a player who clears the local pack — or
+   * starts in a region whose biome pool lacks the target — would strand the
+   * gold wayfinding marker with no live target, so the rim arrow would have
+   * nothing to point at. Throttled to one attempt per few seconds; each
+   * attempt spawns ONE target on a walkable tile outside every safe site, at
+   * least a few tiles from the hero so it never pops into the player's face.
+   * `spawnAt` re-checks safety itself, so a refused spot just retries later.
+   */
+  private static readonly QUEST_TARGET_MIN = 3;
+
+  private ensureQuestTargets(delta: number): void {
+    // Guard the same deps the minimap relies on (all assigned in create()).
+    if (!this.combat || !this.player || !this.solidity) return;
+    this._questTargetMs += delta;
+    if (this._questTargetMs < 4000) return;
+    this._questTargetMs = 0;
+    const quest = getQuestSystem().view();
+    // Only open kill quests need live targets (collect quests track items).
+    if (!quest || quest.completed || quest.objective !== "kill") return;
+    const targetKey = quest.targetKey;
+    // Enough live targets already? Leave the world alone.
+    let live = 0;
+    for (const e of this.combat.aliveEnemies()) {
+      if (e.getFlavorKey() === targetKey) live++;
+    }
+    if (live >= GameScene.QUEST_TARGET_MIN) return;
+    // Ring of candidate spots around the hero: 6–14 tiles out — reachable on
+    // foot, far enough to read as an expedition. Reject solid tiles and
+    // anything inside a safe site (the town's own grounds stay rat-free).
+    for (let attempt = 0; attempt < 28; attempt++) {
+      const angle = Math.random() * Math.PI * 2;
+      const distTiles = 6 + Math.floor(Math.random() * 9);
+      const x = this.player.x + Math.cos(angle) * distTiles * TILE;
+      const y = this.player.y + Math.sin(angle) * distTiles * TILE;
+      if (this.solidity.isSolidAtWorld(x, y)) continue;
+      if (this.siteManager?.isSafe(x, y)) continue;
+      // Fire-and-forget: placement bakes a texture asynchronously; a refused
+      // spot simply retries on the next throttle window.
+      void this.combat.spawnAt(targetKey, x, y).catch(() => null);
+      return;
+    }
+  }
+
   // --- Ranged projectiles (Milestone 4, §2h) ------------------------------------
 
   /**
@@ -1648,6 +1698,9 @@ export class GameScene extends Phaser.Scene {
       site: getTownState().snapshot(),
       // Overhaul M3b: the active quest (one slot) travels with the save.
       quest: getQuestSystem().exportPayload(),
+      // Part A (§2i A4): the full quest registry (journal) travels too —
+      // additive field; pre-A4 saves simply lack it and restore the slot.
+      questRegistry: getQuestSystem().exportRegistryPayload(),
     };
     const thumbnail = this.captureThumbnail();
     const rec = detail.overwriteId
@@ -1695,9 +1748,14 @@ export class GameScene extends Phaser.Scene {
     this.gameManager.floor = Math.max(0, Math.floor(d.floor ?? 0));
     this.combat.floor = this.gameManager.floor;
     this.combat.setKills(d.kills ?? 0);
-    // Quest state (overhaul M3b): restore the single quest slot (a save from
-    // before M3b carries no quest field — that simply clears the slot).
-    getQuestSystem().applyPayload(d.quest);
+    // Quest state (overhaul M3b; Part A §2i A4): restore the quest registry
+    // when the save carries one; otherwise fall back to the legacy single
+    // slot (a save from before M3b carries neither — that clears the journal).
+    if (d.questRegistry) {
+      getQuestSystem().applyRegistryPayload(d.questRegistry);
+    } else {
+      getQuestSystem().applyPayload(d.quest);
+    }
     // Site state (overhaul M3): a save carries its town. Restore it, and
     // rebuild the world's sites only when it differs from the current town
     // (legacy saves without a site simply keep the world they land in).

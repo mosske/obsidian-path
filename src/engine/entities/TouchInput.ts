@@ -1,5 +1,6 @@
 import * as Phaser from "phaser";
 import { isWorldInputEnabled } from "../gameState/uiInput";
+import { getSettings } from "../gameState/settings";
 
 /** Callbacks the touch layer drives on the game. */
 export interface TouchCallbacks {
@@ -14,8 +15,6 @@ export interface TouchCallbacks {
   attack?: () => void;
   /** Dodge / roll button pressed. */
   dodge?: () => void;
-  /** Inventory / bag button pressed. */
-  inventory?: () => void;
   /**
    * A world tap was released: a short, near-stationary touch that landed on open
    * ground (not on a control button). The scene routes it — tap an enemy to
@@ -26,10 +25,13 @@ export interface TouchCallbacks {
 }
 
 /**
- * On-screen touch controls (Milestone 4, §2h) — a 4-way D-pad (bottom-left),
- * swipe-to-step and tap-to-target gestures across the world, and three action
- * buttons (bottom-right), all drawn as real Phaser graphics so they're visible
- * on every phone.
+ * On-screen touch controls (Milestone 4, §2h; Part A §2i) — a compact 4-way
+ * D-pad (bottom-left), swipe-to-step and tap-to-target gestures across the
+ * world, and two action buttons (attack / dodge, bottom-right), all drawn as
+ * real Phaser graphics so they're visible on every phone. The old third
+ * "bag/padlock" button was removed (Part A): it duplicated the React
+ * hotbar's Inventory button. The D-pad can be hidden via Settings →
+ * "Show D-pad" for players who prefer tap-to-move + swipe only.
  *
  * Input model (turn-based, one action per beat):
  *  - **D-pad**: tap an arm for one step; hold to keep stepping (the director
@@ -52,7 +54,7 @@ export interface TouchCallbacks {
  */
 
 type DpadDir = "up" | "down" | "left" | "right";
-type ButtonName = "attack" | "dodge" | "inventory";
+type ButtonName = "attack" | "dodge";
 
 const noop = (): void => {};
 
@@ -87,7 +89,6 @@ export class TouchInput {
   /** Action-button geometry. */
   private readonly attackBtn: Btn = { x: 0, y: 0, r: 0 };
   private readonly dodgeBtn: Btn = { x: 0, y: 0, r: 0 };
-  private readonly invBtn: Btn = { x: 0, y: 0, r: 0 };
 
   /** D-pad hold-to-repeat state (the pointer id holding an arm). */
   private dpadHold: { dir: DpadDir; pointerId: number; nextRepeatAt: number } | null = null;
@@ -108,14 +109,22 @@ export class TouchInput {
   private everTouched = false;
   private visible = false;
 
+  /** D-pad visibility gate (Settings → "Show D-pad", Part A §2i). */
+  private dpadVisible = true;
+  /** Settings-change listener handle (removed in destroy()). */
+  private readonly onSettingsChanged = (): void => {
+    this.dpadVisible = getSettings().showDpad;
+    this.redraw();
+  };
+
   constructor(callbacks: TouchCallbacks) {
     this.cb = {
       step: callbacks.step ?? noop,
       attack: callbacks.attack ?? noop,
       dodge: callbacks.dodge ?? noop,
-      inventory: callbacks.inventory ?? noop,
       worldTap: callbacks.worldTap ?? noop,
     };
+    this.dpadVisible = getSettings().showDpad;
   }
 
   /** Replace callbacks (missing keys keep their previous handler). */
@@ -123,7 +132,6 @@ export class TouchInput {
     if (callbacks.step) this.cb.step = callbacks.step;
     if (callbacks.attack) this.cb.attack = callbacks.attack;
     if (callbacks.dodge) this.cb.dodge = callbacks.dodge;
-    if (callbacks.inventory) this.cb.inventory = callbacks.inventory;
     if (callbacks.worldTap) this.cb.worldTap = callbacks.worldTap;
   }
 
@@ -145,6 +153,10 @@ export class TouchInput {
     input.on("pointerupoutside", this.handleUp, this);
 
     this.visible = this.detectCoarsePointer();
+    this.dpadVisible = getSettings().showDpad;
+    if (typeof window !== "undefined") {
+      window.addEventListener("obsidian-settings-changed", this.onSettingsChanged);
+    }
     this.resize(scene.scale.width, scene.scale.height);
   }
 
@@ -171,10 +183,12 @@ export class TouchInput {
     const m = Math.min(w, h);
 
     // --- D-pad (bottom-left): four circular arms in a plus -------------------
-    const r = Phaser.Math.Clamp(m * 0.082, 28, 44);
+    // Part A (§2i): shrunk ~44% from the M4 sizing and raised clear of the
+    // bottom-left save/slot hotbar, so the pad never overlaps React chrome.
+    const r = Phaser.Math.Clamp(m * 0.047, 16, 25);
     const spacing = r * 1.5;
-    const padX = spacing + r + 16;
-    const padY = h - spacing - r - 40;
+    const padX = spacing + r + 14;
+    const padY = h - spacing - r - 76;
     this.dpad.up = { x: padX, y: padY - spacing, r };
     this.dpad.down = { x: padX, y: padY + spacing, r };
     this.dpad.left = { x: padX - spacing, y: padY, r };
@@ -191,11 +205,6 @@ export class TouchInput {
     this.dodgeBtn.y = h - dr - 88;
     this.dodgeBtn.r = dr;
 
-    const ir = Math.round(ar * 0.6);
-    this.invBtn.x = w - ar - 20;
-    this.invBtn.y = h - ar * 2 - ir - 96;
-    this.invBtn.r = ir;
-
     this.redraw();
   }
 
@@ -207,6 +216,9 @@ export class TouchInput {
       input.off("pointermove", this.handleMove, this);
       input.off("pointerup", this.handleUp, this);
       input.off("pointerupoutside", this.handleUp, this);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("obsidian-settings-changed", this.onSettingsChanged);
     }
     this.gfx?.destroy();
     this.gfx = null;
@@ -227,8 +239,9 @@ export class TouchInput {
     if (!this.visible) return;
     if (!isWorldInputEnabled()) return;
 
-    // D-pad arms first (tap = one step; start hold-to-repeat).
-    const dir = this.hitDpad(p);
+    // D-pad arms first (tap = one step; start hold-to-repeat). Hidden when the
+    // player turned the D-pad off in Settings (tap-to-move + swipe remain).
+    const dir = this.dpadVisible ? this.hitDpad(p) : null;
     if (dir) {
       this.emitStep(dir);
       const now = this.scene ? this.scene.time.now : 0;
@@ -240,7 +253,6 @@ export class TouchInput {
     // Action buttons.
     if (this.hitButton(p, this.attackBtn, "attack")) return;
     if (this.hitButton(p, this.dodgeBtn, "dodge")) return;
-    if (this.hitButton(p, this.invBtn, "inventory")) return;
 
     // Otherwise: begin a world gesture (swipe / tap), if none is already tracking.
     if (this.gesture === null) {
@@ -309,8 +321,7 @@ export class TouchInput {
     if (dx * dx + dy * dy > r * r) return false;
     this.pressedBy.set(p.id, name);
     if (name === "attack") this.cb.attack();
-    else if (name === "dodge") this.cb.dodge();
-    else this.cb.inventory();
+    else this.cb.dodge();
     this.redraw();
     return true;
   }
@@ -350,10 +361,9 @@ export class TouchInput {
     g.clear();
     if (!this.visible) return;
 
-    this.drawDpad(g);
+    if (this.dpadVisible) this.drawDpad(g);
     this.drawButton(g, this.attackBtn, 0xd94f3d, this.isPressed("attack"), "sword");
     this.drawButton(g, this.dodgeBtn, 0x6b9fd8, this.isPressed("dodge"), "dash");
-    this.drawButton(g, this.invBtn, 0xffd166, this.isPressed("inventory"), "bag");
   }
 
   private drawDpad(g: Phaser.GameObjects.Graphics): void {
@@ -404,7 +414,7 @@ export class TouchInput {
     g.fillPath();
   }
 
-  private drawButton(g: Phaser.GameObjects.Graphics, btn: Btn, color: number, pressed: boolean, glyph: "sword" | "dash" | "bag"): void {
+  private drawButton(g: Phaser.GameObjects.Graphics, btn: Btn, color: number, pressed: boolean, glyph: "sword" | "dash"): void {
     const { x, y, r } = btn;
 
     g.fillStyle(color, pressed ? 0.6 : 0.32);
@@ -412,7 +422,7 @@ export class TouchInput {
     g.lineStyle(2, 0xe7d9c7, pressed ? 0.8 : 0.5);
     g.strokeCircle(x, y, r);
 
-    const ink = glyph === "bag" ? 0x241a06 : 0xf3e2ce;
+    const ink = 0xf3e2ce;
     g.lineStyle(Math.max(2, r * 0.09), ink, 0.95);
 
     if (glyph === "sword") {
@@ -420,7 +430,7 @@ export class TouchInput {
       g.lineBetween(x - r * 0.32, y - r * 0.12, x + r * 0.32, y - r * 0.12);
       g.fillStyle(ink, 0.95);
       g.fillCircle(x, y + r * 0.55, r * 0.09);
-    } else if (glyph === "dash") {
+    } else {
       const c = r * 0.34;
       g.beginPath();
       g.moveTo(x - c, y - c);
@@ -431,12 +441,6 @@ export class TouchInput {
       g.moveTo(x + c * 0.1, y - c);
       g.lineTo(x + c * 1.5, y);
       g.lineTo(x + c * 0.1, y + c);
-      g.strokePath();
-    } else {
-      g.fillStyle(ink, 0.95);
-      g.fillRoundedRect(x - r * 0.42, y - r * 0.12, r * 0.84, r * 0.62, r * 0.12);
-      g.beginPath();
-      g.arc(x, y - r * 0.12, r * 0.26, Math.PI, Math.PI * 2);
       g.strokePath();
     }
   }

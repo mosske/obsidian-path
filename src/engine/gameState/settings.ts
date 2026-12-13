@@ -10,11 +10,13 @@
 export interface GameSettings {
   /** Sound effects on/off (AudioManager.setEnabled at scene boot). */
   sfx: boolean;
+  /** Show the on-screen 4-way D-pad (Part A §2i). Off = tap-to-move + swipe only. */
+  showDpad: boolean;
 }
 
 const SETTINGS_KEY = "obsidian-path.settings.v1";
 
-export const DEFAULT_SETTINGS: GameSettings = { sfx: true };
+export const DEFAULT_SETTINGS: GameSettings = { sfx: true, showDpad: true };
 
 /** Read the stored settings, falling back to defaults field-by-field. */
 export function getSettings(): GameSettings {
@@ -25,6 +27,8 @@ export function getSettings(): GameSettings {
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
     return {
       sfx: typeof parsed.sfx === "boolean" ? parsed.sfx : DEFAULT_SETTINGS.sfx,
+      showDpad:
+        typeof parsed.showDpad === "boolean" ? parsed.showDpad : DEFAULT_SETTINGS.showDpad,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };

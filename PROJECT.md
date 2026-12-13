@@ -358,6 +358,67 @@ checks, then the player re-tests on device.
 - **Buildings**: realistically scaled relative to characters; **enterable,
   furnished interiors** (tap a door → interior scene with furniture, exit back out).
 
+## 2i. HUD / Vendor / Journal Pass + World Geography Pass (player direction — 2026; Part A → Part B)
+
+Two verified passes from the Z-Fold playtest blueprint. **Part A ships first**
+(each item independently verifiable: typecheck + build green + commit + push +
+Vercel green), then **Part B** proceeds straight after. Currently working
+collision, turn-based combat, and save/load stay intact throughout.
+
+### Part A — HUD cleanup, controls, vendor selling, paper-doll cycling, quest journal
+- **A1 · HUD cleanup & D-pad** ✅ IMPLEMENTED
+  - The circular bag/padlock glyph button above the dodge/attack cluster is
+    REMOVED from `TouchInput` — it duplicated the bottom-left hotbar's
+    Inventory button (and read as a padlock).
+  - The 4-way D-pad shrinks ~44% (arm radius `clamp(m*0.047, 16, 25)`, was
+    `clamp(m*0.082, 28, 44)`) and sits fully clear of the bottom-left
+    save/slot hotbar (raised to `h - spacing - r - 76`).
+  - New Settings toggle **Show D-pad** (`showDpad`, default true) —
+    `obsidian-settings-changed` live-hides/shows the engine-side D-pad for
+    players who prefer tap-to-move + swipe only.
+- **A2 · Paper-doll gear cycling** ✅ IMPLEMENTED
+  - Fixed the M5 gating bug: a slot with exactly one owned item but nothing
+    equipped was un-tappable (`canCycle = ownedCount > 1`), so the one case
+    where cycling matters most — equipping your first/only item — was
+    blocked. Now `ownedCount > 1 || (slot empty && ownedCount ≥ 1)`.
+- **A3 · Vendor sell-back** ✅ IMPLEMENTED
+  - `shop.ts`: `sellPrice(def) = max(1, floor(value/2))` + pure `sellItem(key)`
+    (guards equipped items, removes from the unique-key bag, adds gold).
+  - `ShopModal.tsx`: **Buy / Sell** tabs — the Sell tab lists everything
+    carried (equipped items shown locked), exact sell values, one-tap selling.
+- **A4 · Quest Journal + guaranteed rat marker** ✅ IMPLEMENTED
+  - Quest system upgraded from ONE slot to a registry: `available/tracked/
+    completed` entries + `activeId`, additive save payloads (`quest` legacy
+    field still restores; new optional `questRegistry` field wins when
+    present), `setActive`/`dropQuest` APIs, elder re-offers dropped quests
+    (with "you left us hanging" flavor once `drops > 0`).
+  - New **Quest Journal** modal (`QuestJournal.tsx`, opened by tapping the
+    top-left quest chip): tabs **Current** (details, progress bar, Set
+    Active, Drop) and **Completed** (claimed rewards). Journal is part of
+    the modal input-lock gate; the chip is a real button now.
+  - **Guaranteed rat wayfinding**: while an open kill quest is unfinished,
+    the scene top-up-spawns its targets (`ensureQuestTargets`, throttled to
+    one attempt / 4s, min 3 alive) on walkable tiles 6–14 tiles around the
+    hero, outside every safe site — so the gold quest ring + rim arrow
+    ALWAYS have a live target; `findWaypointMarker` feeds their exact
+    coordinates to `pushMinimapFrame`.
+  - `npm run typecheck` (`tsc --noEmit`) added to package.json as the
+    standing verification gate alongside `next build`.
+
+### Part B — Coherent geography, road network, Ultima VII/Tibia art & interiors
+- **B1 · Coherent terrain**: lower elevation/moisture noise frequency so tiles
+  stop reading as 1×1 confetti; regions group into plains, forest clusters,
+  mountain ranges with passes, cohesive seas/lakes/rivers with proper
+  deep→mid→shore depth rings.
+- **B2 · Settlements & roads**: 2–4 major cities per biome + towns/villages,
+  connected by a hierarchical road network (wide stone main roads city↔city,
+  narrower dirt paths branching to towns/villages) — rendered + walkable.
+- **B3 · Art & interiors**: multi-tone 32×32 ramps, dithering, edge
+  transitions for terrain/props/NPCs/monsters; distinct house/shop/village
+  building graphics scaled to characters; enterable furnished interiors
+  (stone/timber walls, doorways, windows, roof cutaway on entry, floorboards,
+  rugs, beds, tables, bookshelves, shop counters).
+
 ## 3. Core Mechanics (implemented)
 - **Step 1 — Player & input** (`entities/player.ts`): asset-free procedural sprite, 8-dir WASD+arrow movement via Phaser's active-keyboard API; orthographic camera follows the player each frame.
 - **Step 2 — Noise → Biome terrain** (`systems/noise.ts`, `biomes.ts`, `terrain.ts`): per-tile height noise samples map to obsidian/ember/frost biomes and paint colored tiles around the player every frame.

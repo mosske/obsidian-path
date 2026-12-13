@@ -16,7 +16,7 @@
 
 import { ITEMS, type ItemDef } from "./item";
 import { CharacterStore } from "../gameState/character";
-import { InventoryStore } from "../gameState/inventory";
+import { EQUIP_SLOTS, InventoryStore } from "../gameState/inventory";
 
 /** The vendor's curated stock (keys into ITEMS), cheapest first. */
 export const VENDOR_STOCK: readonly string[] = [
@@ -51,6 +51,24 @@ export interface BuyResult {
   reason?: string;
 }
 
+/** Outcome of a sell-back attempt (drives the modal's feedback line). */
+export interface SellResult {
+  ok: boolean;
+  /** Gold granted on a successful sale (the modal echoes it back). */
+  gold?: number;
+  /** Human-readable failure reason ("Equipped — unequip it first", ...). */
+  reason?: string;
+}
+
+/**
+ * Sell-back price (Part A, §2i A3): vendors buy at half of an item's listed
+ * value, floored, with a 1g minimum so nothing is ever worthless. Pure — the
+ * Sell tab renders the exact same number `sellItem` will pay.
+ */
+export function sellPrice(def: ItemDef): number {
+  return Math.max(1, Math.floor(def.value / 2));
+}
+
 /** Look up a stock key's definition (undefined for unknown keys). */
 export function stockItem(key: string): ItemDef | undefined {
   return ITEMS[key];
@@ -78,4 +96,32 @@ export function buyItem(key: string): BuyResult {
     return { ok: false, reason: "Could not carry that" };
   }
   return { ok: true };
+}
+
+/**
+ * Sell one carried item back to the vendor (Part A, §2i A3): the mirror of
+ * `buyItem` at half value. Guards:
+ *  - the item must be in the bag (unique-key inventory — one copy each);
+ *  - it must NOT be worn: anything occupying a paper-doll slot is locked, so
+ *    a vendor can never strip the hero mid-exploration (the Sell tab shows
+ *    these rows disabled with the exact reason).
+ * The gold grant happens only after the bag copy is confirmed removed, so a
+ * rejected sale can never duplicate an item.
+ */
+export function sellItem(key: string): SellResult {
+  const inv = InventoryStore.getInstance();
+  const def = inv.find(key) ?? ITEMS[key];
+  if (!def) return { ok: false, reason: "Unknown item" };
+  // Equipped guard: scan every paper-doll slot for this key.
+  for (const slot of EQUIP_SLOTS) {
+    if (inv.equipped[slot] === key) {
+      return { ok: false, reason: "Equipped — unequip it first" };
+    }
+  }
+  if (!inv.removeItem(key)) {
+    return { ok: false, reason: "Not in your bag" };
+  }
+  const gold = sellPrice(def);
+  CharacterStore.getInstance().addGold(gold);
+  return { ok: true, gold };
 }

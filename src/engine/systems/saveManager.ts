@@ -5,7 +5,7 @@ import type { CombatSystem } from "../combat/combatSystem";
 import { captureBuild } from "../gameState/buildSnapshot";
 import type { CharacterPayload } from "../gameState/character";
 import type { InventoryPayload } from "../gameState/inventory";
-import type { QuestPayload } from "../gameState/quests";
+import type { QuestPayload, QuestRegistryPayload } from "../gameState/quests";
 
 /** A fully-serialized player build snapshot, persisted alongside a run record. */
 export interface BuildSnapshot {
@@ -113,8 +113,16 @@ export interface SavePayload {
   /**
    * Active quest slot (overhaul M3b, §2g): the single quest's id/progress/
    * completion. Optional — saves from before M3b simply restore no quest.
+   * Superseded by `questRegistry` (Part A, §2i A4) when both are present.
    */
   quest?: QuestPayload;
+  /**
+   * Quest registry (Part A, §2i A4): the full journal state (tracked +
+   * completed entries, active id). Additive optional field — when present it
+   * wins over the legacy `quest` slot; saves from before A4 simply carry the
+   * legacy field (or neither).
+   */
+  questRegistry?: QuestRegistryPayload;
 }
 
 /** One named save slot record. */

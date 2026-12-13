@@ -515,13 +515,23 @@ function SlotChip({
 }) {
   const item = equippedKey ? ITEMS[equippedKey] : undefined;
   const chips = item?.bonuses ? bonusChips(item.bonuses) : [];
-  const canCycle = ownedCount > 1;
+  // Part A (§2i): cycling is possible whenever there's something to switch TO —
+  // multiple owned templates, OR an empty slot with at least one owned item
+  // (the M5 gate `ownedCount > 1` blocked equipping your first/only item,
+  // exactly when the player needs it). cycleSlot handles both cases.
+  const canCycle = ownedCount > 1 || (!equippedKey && ownedCount > 0);
   return (
     <button
       type="button"
       onClick={canCycle ? onCycle : undefined}
       disabled={!canCycle}
-      title={canCycle ? `Tap to cycle — ${ownedCount} owned` : undefined}
+      title={
+        canCycle
+          ? equippedKey
+            ? `Tap to cycle — ${ownedCount} owned`
+            : `Tap to equip — ${ownedCount} owned`
+          : undefined
+      }
       className={`min-h-[42px] w-full rounded border px-1.5 py-1 text-left transition ${
         item ? "border-ash bg-obsidian/70" : "border-dashed border-ash/50 bg-obsidian/30"
       } ${
@@ -532,7 +542,7 @@ function SlotChip({
     >
       <p className="flex items-center justify-between gap-1 font-mono text-[9px] uppercase tracking-widest text-frost">
         <span className="truncate">{slot}</span>
-        {canCycle && (
+        {ownedCount > 1 && (
           <span className="shrink-0 rounded bg-ember/25 px-1 font-semibold text-ember">
             {ownedCount}
           </span>

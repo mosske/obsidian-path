@@ -17,12 +17,21 @@ export function SettingsScreen({
   className?: string;
 }) {
   const [sfx, setSfx] = useState(() => getSettings().sfx);
+  const [showDpad, setShowDpad] = useState(() => getSettings().showDpad);
 
   function toggleSfx(): void {
     const next = !sfx;
     setSfx(next);
     updateSettings({ sfx: next });
     // Live-apply if a game scene is running (no-op on the title screen).
+    window.dispatchEvent(new CustomEvent("obsidian-settings-changed"));
+  }
+
+  function toggleDpad(): void {
+    const next = !showDpad;
+    setShowDpad(next);
+    updateSettings({ showDpad: next });
+    // Live-apply: TouchInput listens for this event and hides/shows the pad.
     window.dispatchEvent(new CustomEvent("obsidian-settings-changed"));
   }
 
@@ -65,10 +74,34 @@ export function SettingsScreen({
           </button>
         </label>
 
+        <label className="flex items-center justify-between gap-3">
+          <span className="font-mono text-xs uppercase tracking-widest text-slate-200">
+            Show D-pad
+            <span className="block font-sans text-[10px] normal-case tracking-normal text-slate-500">
+              On-screen movement buttons (off = tap-to-move + swipe)
+            </span>
+          </span>
+          <button
+            role="switch"
+            aria-checked={showDpad}
+            aria-label="Toggle on-screen D-pad"
+            onClick={toggleDpad}
+            className={`relative h-6 w-11 shrink-0 rounded-full border transition ${
+              showDpad ? "border-ember/60 bg-ember/30" : "border-ash bg-obsidian"
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 h-4 w-4 rounded-full transition-all ${
+                showDpad ? "left-6 bg-ember" : "left-1 bg-slate-500"
+              }`}
+            />
+          </button>
+        </label>
+
         <p className="font-mono text-[10px] leading-relaxed text-slate-500">
-          More options (touch controls, screen shake, accessibility) arrive with
-          later milestones. Saves live on this device and can be exported when
-          that system lands.
+          More options (screen shake, accessibility) arrive with later
+          milestones. Saves live on this device and can be exported when that
+          system lands.
         </p>
       </div>
     </div>

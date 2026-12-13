@@ -1,28 +1,31 @@
 /**
- * Minimal quest system (overhaul M3b, §2g) — one tracked objective at a time,
- * the smallest slice that makes the world feel alive: the starter quest
- * ("cull the rats") with an XP + gold reward.
+ * Quest system (overhaul M3b, §2g; Part A, §2i A4) — a quest REGISTRY with a
+ * journal, replacing the M3b single-slot experiment.
  *
  * Pure engine-side logic (no phaser, no React): the scene feeds kill/collect
  * events through `notifyKill`/`notifyCollect`, the CombatSystem's kill hook
- * drives `notifyKill`, and the React HUD/modal layer polls `view()` (the
- * codebase's established polling pattern) plus the `obsidian-quest-update`
- * window event for immediacy.
+ * drives `notifyKill`, and the React HUD/modal layer polls `view()`/`journal()`
+ * plus the `obsidian-quest-update` window event for immediacy.
  *
- * Deliberately scoped for M3b:
- *  - ONE quest slot (the starter quest). A quest log with parallel quests is
- *    §2e's future phase.
- *  - Objectives are "kill <flavor>" or "collect <item key>" — both modeled,
- *    only the kill flavor is wired in M3b (the starter quest is a kill quest;
- *    collect hooks arrive with collect quests).
- *  - Completion is automatic at count: the reward (XP + gold) is granted
- *    immediately. "Return to the quest giver" follow-ups come with the quest
- *    log.
+ * Model (Part A, A4):
+ *  - Every quest in `QUESTS` starts **available**. Accepting one (`start`)
+ *    tracks it and makes it the **active** quest — the only one that
+ *    progresses on kills/collects and the one the minimap's gold wayfinding
+ *    marker tracks (`view()`).
+ *  - `setActive(id)` switches which tracked quest is active; `dropQuest(id)`
+ *    untracks it (progress resets, the elder re-offers it afterwards).
+ *  - Completion is automatic at count: the reward (XP + gold) is granted and
+ *    the entry moves to the journal's Completed tab.
  *
- * The state is serializable (`exportPayload`/`applyPayload`) so it rides
- * named saves as an additive optional field; old saves simply restore no
- * quest. Kept phaser-free so the statically-imported Title Screen can reset
- * it on New Game without pulling the engine into the SSR graph.
+ * Serialization is ADDITIVE and backward compatible:
+ *  - `exportPayload`/`applyPayload` keep the legacy M3b single-slot shape
+ *    (`quest?: QuestPayload` on the save), so old saves still restore.
+ *  - `exportRegistryPayload`/`applyRegistryPayload` ride a newer optional
+ *    save field (`questRegistry`); when present it wins, and a missing
+ *    registry falls back to the legacy payload (or clears the journal).
+ *
+ * Kept phaser-free so the statically-imported Title Screen can reset it on
+ * New Game without pulling the engine into the SSR graph.
  */
 
 import { CharacterStore } from "./character";
@@ -46,7 +49,7 @@ export interface QuestDef {
   reward: { xp: number; gold: number };
 }
 
-/** The M3 quest table. */
+/** The quest table. */
 export const QUESTS: Record<string, QuestDef> = {
   starter: {
     id: "starter",
@@ -60,11 +63,37 @@ export const QUESTS: Record<string, QuestDef> = {
   },
 };
 
-/** Serializable quest progress (rides saves). */
+/**
+ * Lifecycle of one quest entry:
+ *  - `available` — not accepted; the elder offers it.
+ *  - `tracked`   — accepted and listed in the journal's Current tab.
+ *  - `completed` — objective met, reward granted; journal's Completed tab.
+ */
+export type QuestState = "available" | "tracked" | "completed";
+
+/** One quest's run state (the registry's row). */
+export interface QuestEntry {
+  id: string;
+  state: QuestState;
+  /** Kills/collects landed so far (only the ACTIVE tracked quest progresses). */
+  progress: number;
+  /** Times dropped — drives the elder's "you left us hanging" re-offer flavor. */
+  drops: number;
+}
+
+/** Legacy M3b single-slot progress (rides saves written before the registry). */
 export interface QuestPayload {
   id: string;
   progress: number;
   completed: boolean;
+}
+
+/** Registry save payload (Part A, A4) — additive optional save field. */
+export interface QuestRegistryPayload {
+  /** Every entry the run has touched (available entries are not serialized). */
+  entries: QuestEntry[];
+  /** The active quest (must be tracked or completed); null when none. */
+  activeId: string | null;
 }
 
 /** View snapshot for the React HUD / dialogs (labels resolved UI-side). */
@@ -81,26 +110,101 @@ export interface QuestView {
   reward: { xp: number; gold: number };
 }
 
+/** Journal snapshot for the Quest Journal modal (Part A, A4). */
+export interface QuestJournalView {
+  /** Tracked quests (the Current tab); the active one first. */
+  current: QuestView[];
+  /** Finished quests (the Completed tab). */
+  completed: QuestView[];
+  /** Which tracked quest is currently progressing + driving wayfinding. */
+  activeId: string | null;
+}
+
 /** Window event fired on every quest state change (accepted/progress/completed). */
 export const QUEST_UPDATE_EVENT = "obsidian-quest-update";
 
 class QuestSystemStore {
-  /** The single active quest slot (null = nothing accepted yet). */
-  private payload: QuestPayload | null = null;
+  /** id -> entry; seeded from QUESTS (everything available). */
+  private entries = new Map<string, QuestEntry>();
+  /** The quest that progresses + drives the wayfinding marker. */
+  private activeId: string | null = null;
 
-  /** Current progress (copy), or null when no quest is active. */
-  public get active(): QuestPayload | null {
-    return this.payload ? { ...this.payload } : null;
+  constructor() {
+    this.seed();
+  }
+
+  /** Reset every entry to available (New Game / pre-restore boot). */
+  private seed(): void {
+    this.entries.clear();
+    for (const id of Object.keys(QUESTS)) {
+      this.entries.set(id, { id, state: "available", progress: 0, drops: 0 });
+    }
+    this.activeId = null;
   }
 
   /**
-   * Accept a quest into the single slot. Returns false when the id is
-   * unknown or a quest already occupies the slot.
+   * The active quest in the legacy payload shape, or null when nothing is
+   * actively tracked. Kept for old callers (SiteManager's beacon, saves).
+   */
+  public get active(): QuestPayload | null {
+    if (!this.activeId) return null;
+    const e = this.entries.get(this.activeId);
+    if (!e || e.state !== "tracked") return null;
+    return { id: e.id, progress: e.progress, completed: false };
+  }
+
+  /** Raw copy of one entry (QuestDialog needs state + drops), or null. */
+  public entry(id: string): QuestEntry | null {
+    const e = this.entries.get(id);
+    return e ? { ...e } : null;
+  }
+
+  /** True while at least one quest is tracked (journal's Current tab). */
+  public hasTracked(): boolean {
+    for (const e of this.entries.values()) {
+      if (e.state === "tracked") return true;
+    }
+    return false;
+  }
+
+  /**
+   * Accept a quest: available → tracked + active. Re-accepting an already
+   * tracked quest simply makes it active. Returns false for unknown ids and
+   * completed quests (those are finished — the elder only thanks you).
    */
   public start(id: string): boolean {
     const def = QUESTS[id];
-    if (!def || this.payload) return false;
-    this.payload = { id, progress: 0, completed: false };
+    const e = this.entries.get(id);
+    if (!def || !e || e.state === "completed") return false;
+    if (e.state === "available") {
+      e.state = "tracked";
+      e.progress = 0;
+    }
+    this.activeId = id;
+    this.emit();
+    return true;
+  }
+
+  /** Switch the active quest to another tracked one (journal "Set Active"). */
+  public setActive(id: string): boolean {
+    const e = this.entries.get(id);
+    if (!e || e.state !== "tracked") return false;
+    this.activeId = id;
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Drop a tracked quest (journal "Drop"): it untracks, resets progress, and
+   * counts as a drop so the elder's re-offer can acknowledge it.
+   */
+  public dropQuest(id: string): boolean {
+    const e = this.entries.get(id);
+    if (!e || e.state !== "tracked") return false;
+    e.state = "available";
+    e.progress = 0;
+    e.drops += 1;
+    if (this.activeId === id) this.activeId = null;
     this.emit();
     return true;
   }
@@ -110,35 +214,68 @@ class QuestSystemStore {
     this.progressOn("kill", flavorKey);
   }
 
-  /** Feed a collect (wired when collect quests arrive; unused in M3b). */
+  /** Feed a collect (wired when collect quests arrive). */
   public notifyCollect(itemKey: string): void {
     this.progressOn("collect", itemKey);
   }
 
-  /** Apply one progress tick if it matches the active objective. */
+  /** Apply one progress tick — ONLY to the active tracked quest. */
   private progressOn(kind: QuestObjectiveKind, key: string): void {
-    if (!this.payload) return;
-    const def = QUESTS[this.payload.id];
-    if (!def || this.payload.completed) return;
+    if (!this.activeId) return;
+    const e = this.entries.get(this.activeId);
+    if (!e || e.state !== "tracked") return;
+    const def = QUESTS[e.id];
+    if (!def) return;
     if (def.objective !== kind || def.targetKey !== key) return;
-    this.payload.progress = Math.min(def.count, this.payload.progress + 1);
-    if (this.payload.progress >= def.count) this.complete(def);
+    e.progress = Math.min(def.count, e.progress + 1);
+    if (e.progress >= def.count) this.complete(e, def);
     this.emit();
   }
 
-  /** Grant the reward and mark the quest done (called once, at count). */
-  private complete(def: QuestDef): void {
-    if (!this.payload) return;
-    this.payload.completed = true;
+  /** Grant the reward and move the entry to Completed (called once, at count). */
+  private complete(e: QuestEntry, def: QuestDef): void {
+    e.state = "completed";
+    e.progress = def.count;
     const char = CharacterStore.getInstance();
     char.addGold(def.reward.gold);
     char.addXp(def.reward.xp);
+    // activeId deliberately KEEPS pointing at the finished quest: the HUD
+    // needs view() to report the completion (toast), and wayfinding skips
+    // completed quests on its own.
   }
 
-  /** HUD/dialog view of the active quest, or null. */
+  /** HUD/dialog view of the ACTIVE quest (any state), or null. */
   public view(): QuestView | null {
-    if (!this.payload) return null;
-    const def = QUESTS[this.payload.id];
+    if (!this.activeId) return null;
+    const e = this.entries.get(this.activeId);
+    if (!e) return null;
+    return this.viewFor(e);
+  }
+
+  /** Journal snapshot for the Quest Journal modal. */
+  public journal(): QuestJournalView {
+    const current: QuestView[] = [];
+    const completed: QuestView[] = [];
+    for (const e of this.entries.values()) {
+      if (!QUESTS[e.id]) continue;
+      const v = this.viewFor(e);
+      if (!v) continue;
+      if (e.state === "tracked") current.push(v);
+      else if (e.state === "completed") completed.push(v);
+    }
+    // Active first, then alphabetical — a stable, predictable order.
+    current.sort((a, b) => {
+      const aa = a.id === this.activeId ? 0 : 1;
+      const bb = b.id === this.activeId ? 0 : 1;
+      return aa - bb || a.id.localeCompare(b.id);
+    });
+    completed.sort((a, b) => a.id.localeCompare(b.id));
+    return { current, completed, activeId: this.activeId };
+  }
+
+  /** Build a QuestView from an entry (labels resolved UI-side). */
+  private viewFor(e: QuestEntry): QuestView | null {
+    const def = QUESTS[e.id];
     if (!def) return null;
     return {
       id: def.id,
@@ -146,35 +283,85 @@ class QuestSystemStore {
       description: def.description,
       objective: def.objective,
       targetKey: def.targetKey,
-      progress: this.payload.progress,
+      progress: e.progress,
       count: def.count,
-      completed: this.payload.completed,
+      completed: e.state === "completed",
       reward: { ...def.reward },
     };
   }
 
-  /** Save-payload form (undefined when no quest is active). */
+  /**
+   * Legacy save-payload form (the active quest, old single-slot shape).
+   * Mirrors whatever is active so pre-registry readers still see something.
+   */
   public exportPayload(): QuestPayload | undefined {
-    return this.payload ? { ...this.payload } : undefined;
+    if (!this.activeId) return undefined;
+    const e = this.entries.get(this.activeId);
+    if (!e) return undefined;
+    return { id: e.id, progress: e.progress, completed: e.state === "completed" };
   }
 
-  /** Restore from a save payload (a missing payload clears the slot). */
+  /** Registry save payload (Part A, A4) — undefined when nothing was touched. */
+  public exportRegistryPayload(): QuestRegistryPayload | undefined {
+    const entries: QuestEntry[] = [];
+    for (const e of this.entries.values()) {
+      if (e.state !== "available") entries.push({ ...e });
+    }
+    if (!entries.length) return undefined;
+    return { entries, activeId: this.activeId };
+  }
+
+  /**
+   * Legacy restore path (pre-registry saves): one quest in hand. A missing
+   * payload clears the journal (New Game / pre-M3b saves).
+   */
   public applyPayload(p: QuestPayload | undefined): void {
-    if (!p || !QUESTS[p.id]) {
-      this.payload = null;
-    } else {
-      this.payload = {
-        id: p.id,
-        progress: Math.max(0, Math.min(QUESTS[p.id].count, Math.floor(p.progress ?? 0))),
-        completed: !!p.completed,
-      };
+    this.seed();
+    if (p && QUESTS[p.id]) {
+      const def = QUESTS[p.id];
+      const e = this.entries.get(p.id)!;
+      e.progress = Math.max(0, Math.min(def.count, Math.floor(p.progress ?? 0)));
+      e.state = p.completed ? "completed" : "tracked";
+      this.activeId = p.id;
     }
     this.emit();
   }
 
-  /** Clear the slot (New Game flow — TitleScreen calls this). */
+  /**
+   * Registry restore path (Part A, A4). Unknown ids are skipped, progress is
+   * clamped, and a dangling activeId falls back to null. A completed entry
+   * keeps its progress pinned at count.
+   */
+  public applyRegistryPayload(p: QuestRegistryPayload | undefined): void {
+    this.seed();
+    if (p && Array.isArray(p.entries)) {
+      for (const raw of p.entries) {
+        if (!raw || typeof raw.id !== "string") continue;
+        const def = QUESTS[raw.id];
+        const e = this.entries.get(raw.id);
+        if (!def || !e) continue;
+        e.drops = Math.max(0, Math.floor(raw.drops ?? 0));
+        if (raw.state === "completed") {
+          e.state = "completed";
+          e.progress = def.count;
+        } else if (raw.state === "tracked") {
+          e.state = "tracked";
+          e.progress = Math.max(0, Math.min(def.count, Math.floor(raw.progress ?? 0)));
+        }
+        // "available" (and anything unrecognized) stays available.
+      }
+      const aid = typeof p.activeId === "string" ? p.activeId : null;
+      const ae = aid ? this.entries.get(aid) : undefined;
+      // The active quest must exist and not be available; a completed active
+      // entry is kept so the HUD can still report the completion.
+      this.activeId = ae && ae.state !== "available" ? aid : null;
+    }
+    this.emit();
+  }
+
+  /** Clear everything (New Game flow — TitleScreen calls this). */
   public reset(): void {
-    this.payload = null;
+    this.seed();
     this.emit();
   }
 

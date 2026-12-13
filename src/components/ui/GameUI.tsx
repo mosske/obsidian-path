@@ -13,6 +13,7 @@ import { CharacterCreation } from "@/components/ui/CharacterCreation";
 import { RestModal } from "@/components/ui/RestModal";
 import { ShopModal } from "@/components/ui/ShopModal";
 import { QuestDialog } from "@/components/ui/QuestDialog";
+import { QuestJournal } from "@/components/ui/QuestJournal";
 import Minimap from "@/components/ui/Minimap";
 import { getQuestSystem, QUEST_UPDATE_EVENT, type QuestView } from "@/engine/gameState/quests";
 // Pure module (no Phaser/React): the engine-side modal input gate. Flipping it
@@ -180,6 +181,8 @@ export default function GamePage() {
   // quest tracker chip reads the single quest slot directly from the pure
   // QuestSystem store, refreshed by its update event (kills progress live).
   const [npc, setNpc] = useState<SiteInteractPayload | null>(null);
+  // Quest Journal visibility (Part A, §2i A4): the HUD quest chip opens it.
+  const [journalOpen, setJournalOpen] = useState(false);
   useEffect(() => {
     function onInteract(e: Event) {
       const d = (e as CustomEvent).detail as SiteInteractPayload | undefined;
@@ -191,12 +194,12 @@ export default function GamePage() {
   }, []);
 
   // --- Modal input lock (M4, §2h) ---------------------------------------------
-  // Whenever ANY overlay is on screen (rest, shop, quest dialog, inventory,
-  // character sheet, or the character-creation gate), world input is disabled
-  // engine-side so taps/swipes can never act on the game underneath. The DOM
-  // backdrops already catch pointer events; this is the belt-and-braces gate
-  // the Phaser scene + TouchInput check before acting.
-  const anyModalOpen = restOpen || npc !== null || invOpen || charOpen || needsCreation;
+  // Whenever ANY overlay is on screen (rest, shop, quest dialog, journal,
+  // inventory, character sheet, or the character-creation gate), world input
+  // is disabled engine-side so taps/swipes can never act on the game
+  // underneath. The DOM backdrops already catch pointer events; this is the
+  // belt-and-braces gate the Phaser scene + TouchInput check before acting.
+  const anyModalOpen = restOpen || npc !== null || invOpen || charOpen || journalOpen || needsCreation;
   useEffect(() => {
     setWorldInputEnabled(!anyModalOpen);
     // Re-arm on unmount so a torn-down game never leaves input locked.
@@ -277,19 +280,25 @@ export default function GamePage() {
         </div>
       )}
 
-      {/* Quest tracker chip (overhaul M3b): the active quest + live progress,
-          pinned top-left below the vitality panel — the classic RPG quest-log
-          position. Hidden once the quest completes (the completion toast takes
-          over for a moment). Truncates rather than wrapping, so it can never
-          push the clock or stats out of the top row. */}
+      {/* Quest tracker chip (overhaul M3b; Part A §2i A4): the active quest +
+          live progress, pinned top-left below the vitality panel — the classic
+          RPG quest-log position. Tapping it opens the Quest Journal (Current /
+          Completed tabs, Set Active / Drop). Hidden once the quest completes
+          (the completion toast takes over for a moment). Truncates rather than
+          wrapping, so it can never push the clock or stats out of the top row. */}
       {questView && !questView.completed && (
-        <div className="pointer-events-none absolute left-2 top-16 z-20 max-w-[46%] sm:left-4 sm:top-20">
-          <div className="flex items-center gap-1.5 rounded-md border border-amber-400/30 bg-pathstone/85 px-2 py-1 backdrop-blur">
+        <div className="absolute left-2 top-16 z-20 max-w-[46%] sm:left-4 sm:top-20">
+          <button
+            onClick={() => setJournalOpen(true)}
+            title="Open quest journal"
+            aria-label="Open quest journal"
+            className="pointer-events-auto flex max-w-full items-center gap-1.5 rounded-md border border-amber-400/30 bg-pathstone/85 px-2 py-1 text-left backdrop-blur transition hover:border-amber-400/60 active:scale-95"
+          >
             <ScrollText className="h-3 w-3 shrink-0 text-amber-300" />
             <span className="truncate font-mono text-[10px] text-amber-100 sm:text-[11px]">
               {questView.title} · {questView.progress}/{questView.count}
             </span>
-          </div>
+          </button>
         </div>
       )}
 
@@ -482,6 +491,16 @@ export default function GamePage() {
             questId={npc.id.startsWith("quest:") ? npc.id.slice("quest:".length) : npc.id}
             onClose={() => setNpc(null)}
           />
+        </div>
+      )}
+
+      {/* Quest Journal (Part A, §2i A4): opened by tapping the HUD quest chip.
+           Current / Completed tabs, Set Active / Drop per quest. Same decoupled
+           backdrop pattern as the other modals. */}
+      {journalOpen && (
+        <div className="pointer-events-auto absolute inset-0 z-32 flex items-center justify-center p-2 sm:p-4">
+          <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setJournalOpen(false)} />
+          <QuestJournal className="relative w-[min(94vw,24rem)]" onClose={() => setJournalOpen(false)} />
         </div>
       )}
 
