@@ -1,0 +1,141 @@
+/**
+ * Minimap frame store (Milestone 6, §2h — "Minimap + quest wayfinding").
+ *
+ * Pure + Phaser-free (like the rest of gameState/): the engine scene keeps
+ * ONE frame fresh at ~4Hz in its update loop, and the React HUD polls this
+ * singleton — no engine→React coupling beyond plain, renderable data.
+ *
+ * The frame is a square tile patch centered on the player: every cell's color
+ * is precomputed from the world's single-source-of-truth solidity query (the
+ * same module that blocks steps, routes A*, and occludes light), so the map
+ * never shows a walkable lie. Wayfinding markers ride along as tile offsets
+ * relative to the player (the nearest living quest foe, else the town anchor);
+ * the HUD clamps off-patch markers to the frame rim as guide arrows so the
+ * player can never lose the way back from the outskirts.
+ */
+
+import { getBiome } from "../systems/biomes";
+import type { TileDescription } from "../world/solidity";
+
+/** A wayfinding marker: tile offset from the player + display label. */
+export interface MinimapMarker {
+  /** Tile delta from the player (east +x, south +z). */
+  dx: number;
+  dz: number;
+  /** Human label (quest title / "Town") for the HUD's accessible description. */
+  label: string;
+  /** Quest targets read gold; the town anchor reads soft cyan. */
+  kind: "quest" | "town";
+}
+
+/** One throttled minimap snapshot (rebuilt wholesale by the engine, ~4Hz). */
+export interface MinimapFrame {
+  /** Patch radius in tiles (the frame is (radius*2+1)² cells). */
+  radius: number;
+  /** Edge length in cells (= radius*2+1). */
+  size: number;
+  /** Row-major CSS colors, iz-major: index = (dz + radius) * size + (dx + radius). */
+  colors: string[];
+  /** Row-major walkability (false = blocked: deep water, peak, tree, fence). */
+  solids: boolean[];
+  /** The player's tile — the exact center of the frame. */
+  playerTile: { tx: number; tz: number };
+  /** Active wayfinding marker, or null when nothing is being tracked. */
+  marker: MinimapMarker | null;
+  /** Monotonic counter so the HUD can skip redundant redraws. */
+  stamp: number;
+}
+
+// --- Precomputed tile colors ---------------------------------------------------
+
+/** "#rrggbb" -> packed 0xRRGGBB. */
+function hexToRgb(hex: string): number {
+  return parseInt(hex.slice(1), 16);
+}
+
+/** Channel-wise lerp between two packed colors; t=0 -> a, t=1 -> b. */
+function mixRgb(a: number, b: number, t: number): number {
+  const f = Math.min(1, Math.max(0, t));
+  const ar = (a >> 16) & 255;
+  const ag = (a >> 8) & 255;
+  const ab = a & 255;
+  const br = (b >> 16) & 255;
+  const bg = (b >> 8) & 255;
+  const bb = b & 255;
+  return (
+    (Math.round(ar + (br - ar) * f) << 16) |
+    (Math.round(ag + (bg - ag) * f) << 8) |
+    Math.round(ab + (bb - ab) * f)
+  );
+}
+
+/** Darken toward near-black (f>0) so solid tiles read as obstacles at a glance. */
+function darken(color: number, f: number): number {
+  const k = 1 - Math.min(1, Math.max(0, f));
+  const r = Math.round(((color >> 16) & 255) * k);
+  const g = Math.round(((color >> 8) & 255) * k);
+  const b = Math.round((color & 255) * k);
+  return (r << 16) | (g << 8) | b;
+}
+
+// River palette: banks = the water biome's detail tone, bed = deep navy.
+const WATER_SHALLOW = hexToRgb("#2d7d9a");
+const WATER_DEEP = 0x0b3346;
+/** Wadable stretch: slightly warm + bright, so fords read as crossable. */
+const FORD_TINT = 0x3f7d8a;
+/** Walkable saddle trail through the peaks. */
+const PASS_COLOR = "#b3a276";
+/** Bare peak rock — a touch darker than the mountain biome ground. */
+const MOUNTAIN_COLOR = "#6f6b60";
+
+/**
+ * The minimap cell color for one tile description — graded for a ~4px cell:
+ * rivers shade by depth (darker = deeper = impassable), fords brighten
+ * (wadeable), mountain passes read as a warm trail, and blocking props /
+ * structures darken their tile so obstacles pop out of the palette.
+ */
+export function minimapTileColor(d: TileDescription): string {
+  let rgb: number;
+  if (d.water !== "none") {
+    rgb = mixRgb(WATER_SHALLOW, WATER_DEEP, d.depth);
+    if (d.water === "ford") rgb = mixRgb(rgb, FORD_TINT, 0.45);
+  } else if (d.pass) {
+    rgb = hexToRgb(PASS_COLOR);
+  } else if (d.biome === "mountain") {
+    rgb = hexToRgb(MOUNTAIN_COLOR);
+  } else {
+    const biome = getBiome(d.biome);
+    rgb = biome ? hexToRgb(biome.color) : 0x404040;
+  }
+  if (d.solid) rgb = darken(rgb, 0.42);
+  return `#${rgb.toString(16).padStart(6, "0")}`;
+}
+
+// --- The store ------------------------------------------------------------------
+
+class MinimapStore {
+  private frame: MinimapFrame | null = null;
+
+  /** Replace the current frame (engine side, ~4Hz). */
+  public push(frame: MinimapFrame): void {
+    this.frame = frame;
+  }
+
+  /** The latest frame, or null before the first engine push. */
+  public get(): MinimapFrame | null {
+    return this.frame;
+  }
+
+  /** Drop the frame (scene teardown / back to the title screen). */
+  public reset(): void {
+    this.frame = null;
+  }
+}
+
+let singleton: MinimapStore | null = null;
+
+/** The process-wide minimap store (the title screen clears it on exit). */
+export function getMinimapStore(): MinimapStore {
+  if (!singleton) singleton = new MinimapStore();
+  return singleton;
+}

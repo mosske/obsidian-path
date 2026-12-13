@@ -5,6 +5,7 @@ import {
   tileToWorld,
   worldToTile,
   inRect,
+  buildSiteSoliditySet,
 } from "./sites";
 import { TILE } from "../systems/terrain";
 import type { CombatSystem } from "../combat/combatSystem";
@@ -89,6 +90,13 @@ export class SiteManager {
 
   /** The quest-giver's bobbing "!" beacons (hidden while a quest is held). */
   private questBangs: Phaser.GameObjects.Text[] = [];
+
+  /**
+   * Pure site-solidity map (Milestone 6): tile keys of the structures that
+   * block movement (fences, house walls, wells). Rebuilt with every site list
+   * and read by the scene's solidity query through `isSolidTile`.
+   */
+  private solidTiles: Set<string> = new Set();
 
   /** Portal object data (first portal found; M3 has exactly one). */
   private portal: { tx: number; tz: number; x: number; y: number } | null = null;
@@ -183,6 +191,15 @@ export class SiteManager {
     return this.interactives.indexOf(obj) !== -1;
   }
 
+  /**
+   * True when a movement-blocking structure (fence / house wall / well) stands
+   * on tile (tx, tz). Milestone 6's solidity query reads this through the
+   * scene-wired `siteSolid` hook; the set is rebuilt on every site rebuild.
+   */
+  public isSolidTile(tx: number, tz: number): boolean {
+    return this.solidTiles.has(`${tx},${tz}`);
+  }
+
   // --- Build / rebuild ---------------------------------------------------------
 
   /**
@@ -192,6 +209,10 @@ export class SiteManager {
    */
   public async build(): Promise<void> {
     this._ready = false;
+    // Rebuild the structure-solidity map with the current site list (M6):
+    // fences, house walls, and wells block movement; the portal and NPC
+    // zones stay walkable so travel + interactions keep working.
+    this.solidTiles = buildSiteSoliditySet(this.sites);
     const dummySpots: { x: number; y: number }[] = [];
 
     for (const site of this.sites) {

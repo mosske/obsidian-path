@@ -169,6 +169,71 @@ export class CombatSystem {
     this.biomeOverride = fn;
   }
 
+  /**
+   * Optional world-solidity predicate (scene-wired, Milestone 6): true when a
+   * world position lands on an impassable tile (deep river bed, unpassable
+   * peak, blocking prop, site structure). Unset = open world, everything
+   * walkable (the pre-M6 behavior).
+   */
+  private solidityCheck?: (x: number, y: number) => boolean;
+
+  /** Register the world-solidity predicate (the scene's cached solidity query). */
+  public setSolidityCheck(fn: (x: number, y: number) => boolean): void {
+    this.solidityCheck = fn;
+  }
+
+  /** True when the world position is impassable (false when no predicate is wired). */
+  private isBlocked(x: number, y: number): boolean {
+    return this.solidityCheck ? this.solidityCheck(x, y) : false;
+  }
+
+  /**
+   * Pick a walkable cardinal step from (fromX, fromY) toward (toX, toY):
+   * dominant axis first, then the other axis, then the perpendicular flanks
+   * (M6 solidity detour — foes route around rivers/peaks/forests instead of
+   * bumping forever). `away` flips the preferred direction (hunting flavors
+   * fleeing). Returns null when every candidate is blocked — the mover is
+   * boxed in by terrain and should hold position this turn.
+   */
+  public pickDetourStep(
+    fromX: number,
+    fromY: number,
+    toX: number,
+    toY: number,
+    away = false,
+  ): { sx: number; sy: number } | null {
+    let dx = toX - fromX;
+    let dy = toY - fromY;
+    if (away) {
+      dx = -dx;
+      dy = -dy;
+    }
+    if (dx === 0 && dy === 0) return null;
+    const horiz = Math.abs(dx) >= Math.abs(dy);
+    const sx = Math.sign(dx);
+    const sy = Math.sign(dy);
+    const primary = horiz ? { sx, sy: 0 } : { sx: 0, sy };
+    const secondary = horiz ? { sx: 0, sy } : { sx, sy: 0 };
+    const flanks = horiz
+      ? [{ sx: 0, sy: 1 }, { sx: 0, sy: -1 }]
+      : [{ sx: 1, sy: 0 }, { sx: -1, sy: 0 }];
+    const fromTx = Math.floor(fromX / TILE);
+    const fromTz = Math.floor(fromY / TILE);
+    const seen = new Set<string>();
+    for (const c of [primary, secondary, ...flanks]) {
+      if (c.sx === 0 && c.sy === 0) continue;
+      const k = `${c.sx},${c.sy}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      // Probe the destination tile's center — the same world point the
+      // scene's solidity query floors back to that exact tile.
+      if (!this.isBlocked((fromTx + c.sx) * TILE + TILE / 2, (fromTz + c.sy) * TILE + TILE / 2)) {
+        return c;
+      }
+    }
+    return null;
+  }
+
   /** How many enemies to field this floor (capped so packs stay readable). */
   public enemyCountForFloor(): number {
     return Math.min(this.minAlive + this.floor, 6);
@@ -306,11 +371,16 @@ export class CombatSystem {
       });
       return;
     }
-    if (enemy.behavior === "hunting" && !enemy.provoked && dist > enemy.provokeRadius) {
-      enemy.stepAwayFrom(this.player.x, this.player.y, TURN_STEP_MS, onDone);
+    const fleeing = enemy.behavior === "hunting" && !enemy.provoked && dist > enemy.provokeRadius;
+    // M6: foes step around world-solid tiles (deep river, unpassable peak,
+    // boulder, town wall) instead of bumping forever — the same detour picker
+    // the scene uses for engage approaches. Boxed in by terrain -> hold this turn.
+    const dir = this.pickDetourStep(enemy.x, enemy.y, this.player.x, this.player.y, fleeing);
+    if (!dir) {
+      onDone();
       return;
     }
-    enemy.stepToward(this.player.x, this.player.y, TURN_STEP_MS, onDone);
+    enemy.stepCardinal(dir.sx, dir.sy, TURN_STEP_MS, onDone);
   }
 
   /** Number of *threatening* enemies currently alive — feeds the Threats HUD stat.
@@ -341,8 +411,27 @@ export class CombatSystem {
     // Spread the new member slightly off-center so packs don't stack on one tile.
     const angle = Math.random() * Math.PI * 2;
     const dist = this.spawnRadius / 2 + (Math.random() - 0.5) * 32;
-    const x = this.player.x + Math.cos(angle) * dist;
-    const y = this.player.y + Math.sin(angle) * dist;
+    let x = this.player.x + Math.cos(angle) * dist;
+    let y = this.player.y + Math.sin(angle) * dist;
+
+    // M6: never place a foe on a blocker (deep river bed, peak, boulder,
+    // fence) — re-roll the ring; if the whole neighborhood is solid, skip
+    // this spawn rather than trapping it inside terrain.
+    if (this.isBlocked(x, y)) {
+      let found = false;
+      for (let attempt = 0; attempt < 12 && !found; attempt++) {
+        const a = Math.random() * Math.PI * 2;
+        const d = this.spawnRadius / 2 + (Math.random() - 0.5) * 48;
+        const nx = this.player.x + Math.cos(a) * d;
+        const ny = this.player.y + Math.sin(a) * d;
+        if (!this.isBlocked(nx, ny)) {
+          x = nx;
+          y = ny;
+          found = true;
+        }
+      }
+      if (!found) return;
+    }
 
     // Escalating depth: scale this foe's vitality by its floor's depth band.
     await this.place(type, x, y, this.depthScale(this.floor).vitality);

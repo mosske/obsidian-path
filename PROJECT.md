@@ -308,19 +308,47 @@ checks, then the player re-tests on device.
   through the owned items for that slot (e.g. Leather Cap ↔ Iron Helm), equipping
   the next one; the HUD/inventory reflect the change immediately.
 
-### Milestone 6 — Solidity, rivers & mountains + minimap/wayfinding
-- **Solidity grid** (the `OcclusionSystem.SolidityProvider` seam + a shared pure
+### Milestone 6 — Solidity, rivers & mountains + minimap/wayfinding ✅ SHIPPED
+- **Solidity grid** ✅ (the `OcclusionSystem.SolidityProvider` seam + a shared pure
   `world/solidity.ts`): trees / rocks / cacti / fences / house walls / wells and
   **deep water / mountains** become impassable; A* pathfinding respects it, so
   tap-to-move routes around obstacles.
-- **Rivers & mountains**: a seeded river field carves winding rivers with a depth
+  - Shipped as ONE single-source-of-truth module: pure `describeTile(ix, iz)` →
+    `TileDescription {biome, water, depth, pass, propSolid, structureSolid, solid}`,
+    wrapped by `createSolidityQuery({siteBiome, siteSolid})` → a cached query
+    (`describe / isSolid / isWalkable / isSolidAtWorld / clearCache`). Consumers:
+    player step refusal (bump, no turn spent), enemy `pickDetourStep` + spawn
+    placement, A\* tap-to-move, OcclusionSystem light rays, terrain renderer,
+    minimap colors. The blocking-prop roll is the SAME `rand2(ix, iz, 999)` hash
+    the renderer draws with, so every visible tree/boulder blocks and no
+    prop is walk-through. Tapping an impassable tile walks to the nearest
+    walkable neighbour (`nearestWalkableTile`, 4-tile Chebyshev rings) instead
+    of dead-ending; a site rebuild clears the memo and forces a terrain repaint.
+- **Rivers & mountains** ✅: a seeded river field carves winding rivers with a depth
   gradient (shallow = wadeable, deep = impassable unless a ford/bridge); mountains
   are crossable only via passes/paths. Terrain shading reflects depth (darker =
   deeper).
-- **Minimap + quest wayfinding**: a downsampled tile minimap in the HUD with a
+  - Shipped as single zero-contour noise fields with domain warp: river coverage
+    ~4.5% of the map; `RIVER_DEEP`/`RIVER_SHALLOW` thresholds split deep vs
+    wadeable, fords (`FORD_THRESHOLD`) are marked with crossing stones on both
+    the terrain and the minimap; mountain `PASS_THRESHOLD` carves walkable
+    saddle trails (warm path color) through impassable peaks. Terrain fill is
+    a channel-wise lerp shallow→deep navy with ford brightening; grain is
+    skipped on water so the gradient reads clean.
+- **Minimap + quest wayfinding** ✅: a downsampled tile minimap in the HUD with a
   quest/target indicator (e.g. points toward the rats in the outskirts / back to
   town) and edge guide arrows when the target is off-screen, so players can't get
   lost leaving town.
+  - Shipped as engine-push / React-poll: `gameState/minimap.ts` (pure store +
+    `minimapTileColor`) holds ONE ~4Hz frame (25×25 patch, precomputed CSS
+    colors + solidity flags + marker offsets + stamp); `GameScene.update`
+    throttles `pushMinimapFrame()` at 250ms; `components/ui/Minimap.tsx` polls
+    the store at 500ms, skips unchanged stamps, and paints a DPR-crisp 100px
+    canvas (player diamond dead-center, gold quest ring / cyan town ring,
+    rim-clamped guide arrows when off-patch, "N" tick, live aria-label).
+    Marker priority: nearest living foe matching the active quest's targetKey →
+    town spawn anchor → nothing. Placed under the turn chip (top-right);
+    pointer-events-none; store resets on scene teardown.
 
 ### Milestone 7 — Ultima/Tibia art pass + NPC sizing + enterable interiors
 - **Art pass**: terrain, props, NPCs, and monsters move away from boxy
@@ -381,7 +409,7 @@ the-obsidian-path/
     │   │   ├── boss.ts    # boss stub (text-only visuals)
     │   │   └── TouchInput.ts # VISIBLE edge-trigger joystick + attack/dodge/bag buttons (touch-only)
     │   ├── combat/       # turn-based combat
-    │   │   ├── combatSystem.ts # biome→enemy pools, safe-zone + biome-override seams, spawnAt/place, XP, actEnemy
+    │   │   ├── combatSystem.ts # biome→enemy pools, safe-zone + biome-override seams, solidity check + detour stepping (M6), spawnAt/place, XP, actEnemy
     │   │   ├── turnDirector.ts # turn core: player action → resolve → enemy actions → player
     │   │   └── EffectSystem.ts # hit-stop, shake, flash, particles, dodge ghosts
     │   ├── scenes/
@@ -389,7 +417,9 @@ the-obsidian-path/
     │   ├── world/        # NEW (M3a): structured locations stamped on the procedural world
     │   │   ├── grid.ts       # TILE constant (dependency-free; terrain.ts re-exports it)
     │   │   ├── sites.ts      # pure Site/SiteObject data: tutorial glade + random town, pickTownTile
-    │   │   └── SiteManager.ts # props/labels/dummies/portal light, safe-zone + biome queries, NPC taps
+    │   │   ├── SiteManager.ts # props/labels/dummies/portal light, safe-zone + biome queries, NPC taps
+    │   │   ├── pathfind.ts   # NEW (M4/M6): 4-way A* + nearestWalkableTile (walkability probe seam)
+    │   │   └── solidity.ts   # NEW (M6): pure collision truth — rivers/mountains/props/structures → TileDescription + cached query
     │   ├── items/
     │   │   ├── item.ts   # ItemDef templates + ItemLight + ConsumableEffect (heal/buff)
     │   │   └── shop.ts   # NEW (M3b): pure vendor stock + buyItem (gold check → spend → add, refund-safe)
@@ -397,6 +427,7 @@ the-obsidian-path/
     │   │   ├── gameManager.ts  # floor/vitality/kills + snapshot (incl. turn phase)
     │   │   ├── townState.ts    # NEW (M3a): phaser-free starting-town singleton (tile + name)
     │   │   ├── quests.ts       # NEW (M3b): phaser-free QuestSystem — one slot, kill/collect objectives, save-serializable
+    │   │   ├── minimap.ts      # NEW (M6): phaser-free minimap frame store + depth-graded tile colors
     │   │   ├── character.ts    # CharacterStore: stats/XP/appearance + serialize/restore + resetForNewGame
     │   │   ├── inventory.ts    # InventoryStore: equip slots + consumables + serialize/restore
     │   │   ├── stats.ts        # 5 base stats, derived abilities, roles, XP/level, charisma helpers
@@ -407,7 +438,7 @@ the-obsidian-path/
     │   └── systems/      # terrain, lighting, time, persistence
     │       ├── noise.ts        # seeded simplex-noise (deterministic: height/moisture/temp/corruption)
     │       ├── biomes.ts       # 12 biomes (11 natural + town ground) + corruption solver
-    │       ├── terrain.ts      # TerrainSystem: pixel tiles + deterministic props, tileBiomeOverride hook, TILE re-export
+    │       ├── terrain.ts      # TerrainSystem: pixel tiles + deterministic props, tileDescribe seam (M6 single-source colors/depth), TILE re-export
     │       ├── saveManager.ts  # legacy slot records + named-save API (obsidian-path.saves.v1; additive `site` + `quest` fields)
     │       ├── LightingSystem.ts # SkyClock (40-min day) + ambient day/night controller
     │       ├── LightSourceRegistry.ts # key-addressed point lights: flicker + attach/detach
@@ -428,10 +459,48 @@ the-obsidian-path/
         ├── RestModal.tsx       # Sleep/Wait modal: presets + free picker, combat-gated
         ├── ShopModal.tsx       # NEW (M3b): vendor buy screen — live gold, stock rows, Buy/Owned states
         ├── QuestDialog.tsx     # NEW (M3b): elder exchange — offer / in-progress / done states
+        ├── Minimap.tsx         # NEW (M6): corner minimap — 25×25 patch, quest/town markers, rim guide arrows
         └── HudPanel.tsx        # dark panel wrapper
 ```
 
 ## 6. Progress Log
+- [x] **UPGRADE M6 — Solidity grid, rivers & mountains + minimap/wayfinding (§2h)** — shipped:
+  - **Single-source-of-truth collision** (new pure `world/solidity.ts`, no Phaser):
+    `describeTile(ix, iz)` → `TileDescription {biome, water: none|shallow|deep|ford,
+    depth, pass, propSolid, structureSolid, solid}` over the seeded river/pass
+    fields (single zero-contour field + domain warp, ~4.5% river coverage;
+    RIVER_DEEP/RIVER_SHALLOW/FORD_THRESHOLD/PASS_THRESHOLD calibrated) + the site
+    structure map (fences/house walls/wells) via injected `siteBiome`/`siteSolid`
+    hooks. `createSolidityQuery` memoizes describe/solid per tile (positional key
+    packing, 60k cap, `clearCache()` for site rebuilds). Wired into: player step
+    refusal (bump + no turn spent), enemy detour stepping (`combatSystem.
+    pickDetourStep`: dominant → secondary → flanks, holds position when boxed in),
+    A\* tap-to-move (`requestWalkTo` now probes `isWalkable`; tapping an
+    impassable tile falls back to `nearestWalkableTile`, 4-tile Chebyshev rings),
+    engage approach (`stepTowardWorld` routes around blockers), OcclusionSystem
+    light rays, spawn placement, terrain rendering, and the minimap.
+  - **Terrain depth shading** (`systems/terrain.ts`): the render loop now asks
+    the solidity query for the FULL tile description (`tileDescribe` seam
+    replaces the old biome-override hook) — water fills channel-lerp
+    shallow `#2d7d9a` → deep navy `#0b3346` with ford brightening + crossing
+    stones, mountain passes draw a warm saddle trail, grain is skipped on water,
+    and blocking props (tree/cactus/rock) draw EXACTLY when the query says
+    `propSolid` (same `rand2(ix, iz, 999)` roll, salt-matched) — so the map never
+    shows a walkable lie and no visible prop is walk-through. `invalidate()`
+    forces a repaint after a load-path site rebuild.
+  - **Minimap + wayfinding**: new pure `gameState/minimap.ts` (frame store +
+    `minimapTileColor`, water graded by depth, solid tiles darkened 42%);
+    `GameScene.update` throttles a 25×25-patch frame push at ~4Hz (colors
+    precomputed engine-side, stamp for redraw-skip; marker = nearest living
+    quest-target foe → town anchor → null); new `components/ui/Minimap.tsx`
+    polls at 500ms and paints a DPR-crisp 100px canvas — player diamond
+    center, gold/cyan marker rings, rim-clamped guide arrows off-patch, "N"
+    tick, live aria-label — placed under the turn chip (top-right,
+    pointer-events-none), store reset on scene teardown.
+  - Verified: full-repo typecheck 0 errors, `next build` green (`/` still
+    prerenders static — minimap.ts/solidity.ts/pathfind.ts are phaser-free);
+    phone playtest pending (river wading/fords, pass corridors, tap-around
+    obstacles, minimap marker + arrows).
 - [x] **UPGRADE M5 — Paper-doll gear cycling + equipped-gear visuals (§2h)** — shipped:
   - **Equipped-gear visuals** (`components/ui/Doll.tsx`): the CSS paper doll now
     renders its equipped templates — a **helm** cap over the head (dome + brim +

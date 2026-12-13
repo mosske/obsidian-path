@@ -13,6 +13,7 @@ import { CharacterCreation } from "@/components/ui/CharacterCreation";
 import { RestModal } from "@/components/ui/RestModal";
 import { ShopModal } from "@/components/ui/ShopModal";
 import { QuestDialog } from "@/components/ui/QuestDialog";
+import Minimap from "@/components/ui/Minimap";
 import { getQuestSystem, QUEST_UPDATE_EVENT, type QuestView } from "@/engine/gameState/quests";
 // Pure module (no Phaser/React): the engine-side modal input gate. Flipping it
 // off while any overlay is open guarantees taps can never leak into the world,
@@ -291,6 +292,12 @@ export default function GamePage() {
           </div>
         </div>
       )}
+
+      {/* Minimap (M6, §2h): downsampled tile patch under the turn chip —
+          rivers grade by depth, fords brighten, passes read as trails, and
+          the quest target (gold) / town anchor (cyan) guides the way with
+          rim-clamped arrows. Pure display: taps pass straight through. */}
+      <Minimap />
 
       {/* Quest completion toast — fires the moment the last objective falls
           (the reward is already granted engine-side by then). Sits just below

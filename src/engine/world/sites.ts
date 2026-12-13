@@ -229,3 +229,24 @@ function fenceRing(cx: number, cz: number, r: number): SiteObject[] {
 export function generateSites(townTile: { tx: number; tz: number }, townName?: string): Site[] {
   return [makeTutorialSite(), makeTownSite(townTile, townName)];
 }
+
+/**
+ * The pure site-solidity map (Milestone 6, §2h): the tile keys of every site
+ * structure that blocks movement. Fence rings, house walls, and wells are
+ * solid; the portal stays walkable (stepping on it is how travel works),
+ * signs and NPCs never block (soft clutter + tap targets), and practice
+ * dummies are enemies, not terrain. Keys are `"tx,tz"` strings — the same
+ * convention pathfind.ts uses — so the scene can wire the set straight into
+ * the solidity query's `siteSolid` hook.
+ */
+export function buildSiteSoliditySet(sites: Site[]): Set<string> {
+  const solid = new Set<string>();
+  for (const site of sites) {
+    for (const obj of site.objects) {
+      if (obj.kind === "fence" || obj.kind === "house" || obj.kind === "well") {
+        solid.add(`${obj.tx},${obj.tz}`);
+      }
+    }
+  }
+  return solid;
+}

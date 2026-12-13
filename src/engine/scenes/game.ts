@@ -31,7 +31,7 @@ import {
   restHealFor,
 } from "../systems/restSystem";
 import { LightSourceRegistry } from "../systems/LightSourceRegistry";
-import { OcclusionSystem, OPEN_WORLD } from "../systems/OcclusionSystem";
+import { OcclusionSystem } from "../systems/OcclusionSystem";
 import { ShadowMaskSystem } from "../systems/ShadowMaskSystem";
 import { StatusEffectSystem } from "../systems/statusEffects";
 import { WardenManager } from "../gameState/wardens";
@@ -40,10 +40,12 @@ import { STARTING_GEAR, ITEMS } from "../items/item";
 import type { ItemDef, ProjectileFlavor } from "../items/item";
 import { SiteManager } from "../world/SiteManager";
 import { generateSites, worldToTile } from "../world/sites";
-import { findPath } from "../world/pathfind";
+import { findPath, nearestWalkableTile, type Tile } from "../world/pathfind";
+import { createSolidityQuery, type SolidityQuery } from "../world/solidity";
 import { getTownState } from "../gameState/townState";
 import { getQuestSystem } from "../gameState/quests";
 import { isWorldInputEnabled } from "../gameState/uiInput";
+import { getMinimapStore, minimapTileColor, type MinimapMarker } from "../gameState/minimap";
 
 /**
  * Fold every equipped item's bonuses into one ItemBonuses block (the shape the
@@ -102,6 +104,18 @@ export class GameScene extends Phaser.Scene {
    * the respawn/portal logic below.
    */
   private siteManager?: SiteManager;
+
+  /**
+   * The world's collision truth (Milestone 6): a cached solidity query over
+   * the seeded noise fields + the site structure map. A* routing, blocked
+   * steps, enemy movement, light occlusion, and the minimap all read it.
+   */
+  private solidity!: SolidityQuery;
+
+  /** Minimap frame throttle (~4Hz is plenty for a corner map). */
+  private _minimapMs = 0;
+  /** Monotonic frame stamp so the HUD skips redundant repaints. */
+  private _minimapStamp = 0;
   /** Death-beat overlay text (created in create()). */
   private deathText!: Phaser.GameObjects.Text;
   /**
@@ -189,13 +203,17 @@ export class GameScene extends Phaser.Scene {
     // state from LightingSystem: on Canvas renderers it keeps bookkeeping only.
     this.pointLights = new LightSourceRegistry(this, this.lighting.active);
 
-    // Light occlusion (Lighting Phase C): raycast visibility against world
-    // solidity. The open world occludes nothing (OPEN_WORLD), so every light
-    // stays fully visible today — the machinery is live and the seam is ready:
-    // towns/interiors swap in a SolidityProvider and walls start blocking
-    // light with zero changes elsewhere. The hook scales each source's
-    // intensity by its visible fraction (a torch behind a wall reads dimmer).
-    this.occlusion = new OcclusionSystem(OPEN_WORLD);
+    // Light occlusion (Lighting Phase C + Milestone 6): raycast visibility
+    // against the world's solidity grid. The provider reads the shared
+    // solidity query (created a little further down, once the sites exist);
+    // until then — and for any tile the query hasn't described yet — the world
+    // occludes nothing, so early lights stay fully visible. Deep water,
+    // mountains, forests, and town walls now all block light through this one
+    // seam, with zero changes to the lighting systems themselves.
+    this.occlusion = new OcclusionSystem({
+      tileSize: 64,
+      isSolid: (x, y) => (this.solidity ? this.solidity.isSolidAtWorld(x, y) : false),
+    });
     this.pointLights.setOcclusionScale((key, x, y, radius) =>
       this.occlusion.intensityScale(key, x, y, radius),
     );
@@ -276,11 +294,13 @@ export class GameScene extends Phaser.Scene {
     // plain scene-bound system (NOT a standalone Phaser.Scene — those are only
     // booted by the Phaser manager and have no display list of their own).
     this.terrain = new TerrainSystem(this);
-    // Site ground override (overhaul M3): tiles inside a site render the
-    // site's forced biome (town/plains) instead of the noise map. The
-    // manager is assigned a few lines below; the closure reads it live.
-    this.terrain.tileBiomeOverride = (ix, iz) =>
-      this.siteManager ? this.siteManager.biomeAtTile(ix, iz) : null;
+    // Milestone 6 (§2h): one seam carries the FULL tile description (biome,
+    // water depth, pass, blocking props) from the cached solidity query to
+    // the renderer, so what's drawn is exactly what blocks. The query is
+    // created a few lines below; this closure reads `this.solidity` live, and
+    // the first paint happens in update() — after create() completes.
+    this.terrain.tileDescribe = (ix, iz) =>
+      this.solidity ? this.solidity.describe(ix, iz) : null;
     // Ambient light (Phase A) reaches the ground through the Light2D pipeline;
     // set once here, consumed by every tile the terrain system paints.
     if (this.lighting.active) this.terrain.tilePipeline = "Light2D";
@@ -325,7 +345,26 @@ export class GameScene extends Phaser.Scene {
     this.combat.setSafeZoneCheck((x, y) => siteManager.isSafe(x, y));
     this.combat.setBiomeOverride((x, y) => siteManager.biomeAt(x, y));
     await this.siteManager.build();
-    this.events.on("destroy", () => this.siteManager?.destroy());
+
+    // Milestone 6 (§2h): the world's collision truth. One cached solidity
+    // query over the seeded noise fields (deep water, mountains + passes,
+    // rivers + fords, blocking props) plus the site structure map (fences,
+    // house walls, wells). Everything that needs to know "can I stand here"
+    // reads this: A* tap-to-move, blocked steps, enemy movement, light
+    // occlusion, spawn placement, and the minimap.
+    this.solidity = createSolidityQuery({
+      siteBiome: (tx, tz) => this.siteManager?.biomeAtTile(tx, tz) ?? null,
+      siteSolid: (tx, tz) => this.siteManager?.isSolidTile(tx, tz) ?? false,
+    });
+    // The combat system refuses to spawn packs on blockers and steps its foes
+    // around them (same seam the safe-zone + biome overrides use).
+    this.combat.setSolidityCheck((x, y) => this.solidity.isSolidAtWorld(x, y));
+    this.events.on("destroy", () => {
+      this.siteManager?.destroy();
+      // Drop the minimap frame so the title screen (and the next run's first
+      // frame push) never show a stale patch from a torn-down world.
+      getMinimapStore().reset();
+    });
 
     await this.combat.spawnNearPlayer();
 
@@ -703,6 +742,15 @@ export class GameScene extends Phaser.Scene {
     // Reveal terrain beneath the player each frame.
     this.terrain.renderBiomeTiles(p.x, p.y);
 
+    // Minimap (M6, §2h): rebuild the corner-map frame at ~4Hz. The engine
+    // does all the color math once per frame — the React HUD just paints
+    // whatever stamp changed — so the map stays cheap on a phone.
+    this._minimapMs += delta;
+    if (this._minimapMs >= 250) {
+      this._minimapMs = 0;
+      this.pushMinimapFrame();
+    }
+
     // Sites (overhaul M3): proximity labels fade with distance, and stepping
     // onto the portal tile fires the travel callback.
     this.siteManager?.update(p);
@@ -749,9 +797,38 @@ export class GameScene extends Phaser.Scene {
   private doStep(dx: number, dy: number): void {
     if (!this.director.isPlayerTurn() || !this.player.isAlive) return;
     if (dx === 0 && dy === 0) return;
+    // Milestone 6: the world has collision. A step into deep water, an
+    // unpassable mountain, a river bed, a tree, or a fence is refused WITHOUT
+    // consuming the turn — the hero bumps and the player simply tries another
+    // direction (kind on phones, where a mis-aimed swipe costs nothing).
+    const cur = worldToTile(this.player.x, this.player.y);
+    if (this.solidity.isSolid(cur.tx + dx, cur.tz + dy)) {
+      this.bumpFeedback(dx, dy);
+      return;
+    }
     this.director.setPhase("resolving");
     this.player.stepTowards(dx, dy, TURN_STEP_MS, () => {
       this.director.schedule(TURN_ENEMY_BEAT_MS, () => this.enemyPhase());
+    });
+  }
+
+  /**
+   * Small visual acknowledgment when a step is refused by the terrain (M6):
+   * the hero leans a few pixels toward the blocker and settles back. Purely
+   * cosmetic — the turn is untouched, so the next input acts immediately.
+   */
+  private bumpFeedback(dx: number, dy: number): void {
+    const sprite = this.player.spriteObject;
+    if (!sprite) return;
+    const baseX = sprite.x;
+    const baseY = sprite.y;
+    this.tweens.add({
+      targets: sprite,
+      x: baseX + dx * 10,
+      y: baseY + dy * 10,
+      duration: 70,
+      yoyo: true,
+      ease: "Quad.easeOut",
     });
   }
 
@@ -964,20 +1041,35 @@ export class GameScene extends Phaser.Scene {
 
   /**
    * Queue a walk to the world point (wx, wy): A* from the player's tile to the
-   * tapped tile, then one tile consumed per player turn. Unreachable tiles are
-   * ignored (M6 will feed real collision into the walkability probe).
+   * tapped tile, then one tile consumed per player turn. M6: the walkability
+   * probe is the world's collision truth, so paths route around deep water,
+   * impassable peaks, and blocking props — and a tap on an unreachable tile
+   * walks to the nearest reachable neighbour instead of doing nothing.
    */
   private requestWalkTo(wx: number, wy: number): void {
     const from = worldToTile(this.player.x, this.player.y);
-    const goal = worldToTile(wx, wy);
+    let goal = worldToTile(wx, wy);
+    const walkable = (tx: number, tz: number) => this.solidity.isWalkable(tx, tz);
+    if (!walkable(goal.tx, goal.tz)) {
+      // Tapped something impassable (a peak, a river bend, a tree) — head for
+      // the closest walkable tile within a few steps, so the tap still means
+      // "walk me over there" rather than a dead button.
+      const near = nearestWalkableTile(goal.tx, goal.tz, 4, walkable);
+      if (!near) {
+        this.engageTarget = null;
+        this.walkPath = null;
+        return;
+      }
+      goal = { tx: near.tx, tz: near.tz };
+    }
     if (from.tx === goal.tx && from.tz === goal.tz) {
       this.engageTarget = null;
       this.walkPath = null;
       return;
     }
-    // M4: no collision yet — every tile is walkable. M6 swaps in the solidity grid.
-    const path = findPath(from.tx, from.tz, goal.tx, goal.tz, () => true);
+    const path = findPath(from.tx, from.tz, goal.tx, goal.tz, walkable);
     if (!path || path.length === 0) {
+      // No route through the terrain — the tap is out of reach for now.
       this.engageTarget = null;
       this.walkPath = null;
       return;
@@ -1033,18 +1125,81 @@ export class GameScene extends Phaser.Scene {
     this.doStep(dx, dz);
   }
 
-  /** Step one tile toward a world point on the dominant axis (engage approach). */
+  /** Step one tile toward a world point (engage approach), routing around terrain. */
   private stepTowardWorld(wx: number, wy: number): void {
-    const cur = worldToTile(this.player.x, this.player.y);
-    const goal = worldToTile(wx, wy);
-    const dx = goal.tx - cur.tx;
-    const dz = goal.tz - cur.tz;
-    if (dx === 0 && dz === 0) return;
-    let sx = 0;
-    let sz = 0;
-    if (Math.abs(dx) >= Math.abs(dz)) sx = Math.sign(dx);
-    else sz = Math.sign(dz);
-    this.doStep(sx, sz);
+    // M6: the same detour probe enemies use — dominant axis, then secondary,
+    // then perpendicular flanks. Returns null only when terrain boxes the
+    // player in completely, in which case the turn is held (no wasted step).
+    const step = this.combat.pickDetourStep(this.player.x, this.player.y, wx, wy);
+    if (!step) return;
+    this.doStep(step.sx, step.sy);
+  }
+
+  // --- Minimap frame (Milestone 6, §2h) -----------------------------------------
+
+  /**
+   * Rebuild one minimap frame: a 25×25 tile patch centered on the player,
+   * every cell's color taken from the SAME solidity query that blocks steps
+   * and routes A* — so the map never shows a walkable lie. Wayfinding marker:
+   * nearest living quest target (gold) if one is alive, else the town anchor
+   * (cyan); the HUD clamps off-patch markers to the rim as guide arrows.
+   */
+  private pushMinimapFrame(): void {
+    if (!this.solidity) return;
+    const R = 12;
+    const size = R * 2 + 1;
+    const pt = worldToTile(this.player.x, this.player.y);
+    const colors: string[] = new Array(size * size);
+    const solids: boolean[] = new Array(size * size);
+    for (let dz = -R; dz <= R; dz++) {
+      for (let dx = -R; dx <= R; dx++) {
+        const i = (dz + R) * size + (dx + R);
+        const d = this.solidity.describe(pt.tx + dx, pt.tz + dz);
+        colors[i] = minimapTileColor(d);
+        solids[i] = d.solid;
+      }
+    }
+    getMinimapStore().push({
+      radius: R,
+      size,
+      colors,
+      solids,
+      playerTile: pt,
+      marker: this.findWaypointMarker(pt),
+      stamp: ++this._minimapStamp,
+    });
+  }
+
+  /**
+   * The current wayfinding marker: the nearest living foe whose flavor key
+   * matches the active quest's target (only while the quest is open and
+   * unfinished), otherwise the town spawn anchor so the way home is always
+   * findable. Null when nothing is tracked.
+   */
+  private findWaypointMarker(pt: { tx: number; tz: number }): MinimapMarker | null {
+    const quest = getQuestSystem().view();
+    if (quest && !quest.completed && quest.objective === "kill") {
+      let best: Enemy | null = null;
+      let bestDist = Infinity;
+      for (const e of this.combat.aliveEnemies()) {
+        if (e.getFlavorKey() !== quest.targetKey) continue;
+        const d = (e.x - this.player.x) ** 2 + (e.y - this.player.y) ** 2;
+        if (d < bestDist) {
+          bestDist = d;
+          best = e;
+        }
+      }
+      if (best) {
+        const et = worldToTile(best.x, best.y);
+        return { dx: et.tx - pt.tx, dz: et.tz - pt.tz, label: quest.title, kind: "quest" };
+      }
+    }
+    const town = this.siteManager?.townSpawnAnchor();
+    if (town) {
+      const tt = worldToTile(town.x, town.y);
+      return { dx: tt.tx - pt.tx, dz: tt.tz - pt.tz, label: "Town", kind: "town" };
+    }
+    return null;
   }
 
   // --- Ranged projectiles (Milestone 4, §2h) ------------------------------------
@@ -1553,6 +1708,12 @@ export class GameScene extends Phaser.Scene {
         getTownState().setTown({ tx: d.site.tx, tz: d.site.tz }, savedName);
         const town = getTownState().ensureTown();
         await this.siteManager?.rebuild(generateSites(town, town.name));
+        // The structure map changed with the new town — drop the memoized
+        // solidity answers so the next query describes the restored world,
+        // and force the terrain + minimap to repaint from the new truth
+        // (the player may be standing still; nothing else would trigger it).
+        this.solidity?.clearCache();
+        this.terrain?.invalidate();
       }
     }
     // Player: position, vitality, alive.

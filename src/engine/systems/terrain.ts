@@ -1,5 +1,6 @@
 import * as Phaser from "phaser";
 import { biomeAt, getBiome, type BiomeDef, type PropKind } from "./biomes";
+import { SOLID_PROPS, type TileDescription } from "../world/solidity";
 
 /** Convert a "#rrggbb" hex string to a Phaser 0xRRGGBB color number. */
 function hexToRgb(hex: string): number {
@@ -39,6 +40,43 @@ function hash2(ix: number, iz: number): number {
 /** The k-th stable random value in [0,1) for tile (ix, iz), salted by k. */
 function rand2(ix: number, iz: number, k: number): number {
   return hash2(ix + k * 1013, iz - k * 613);
+}
+
+// River palette (mirrors gameState/minimap.ts so the world and the corner map
+// grade water the same way): banks = the water biome's detail tone, bed = deep
+// navy, fords = a slightly warm brightening (wadeable, readable).
+const WATER_SHALLOW = 0x2d7d9a;
+const WATER_DEEP = 0x0b3346;
+const FORD_TINT = 0x3f7d8a;
+/** Walkable saddle trail through impassable peaks (mountain pass corridors). */
+const PASS_PATH = 0xb3a276;
+const PASS_PATH_LIGHT = 0xc9b98a;
+
+/** Channel-wise lerp between two packed colors; t=0 -> a, t=1 -> b. */
+function mixRgb(a: number, b: number, t: number): number {
+  const f = Math.min(1, Math.max(0, t));
+  const ar = (a >> 16) & 255;
+  const ag = (a >> 8) & 255;
+  const ab = a & 255;
+  const br = (b >> 16) & 255;
+  const bg = (b >> 8) & 255;
+  const bb = b & 255;
+  return (
+    (Math.round(ar + (br - ar) * f) << 16) |
+    (Math.round(ag + (bg - ag) * f) << 8) |
+    Math.round(ab + (bb - ab) * f)
+  );
+}
+
+/**
+ * Depth-graded river/ocean fill (Milestone 6): shallower water reads lighter,
+ * the bed reads near-black navy — the exact gradient the solidity query uses
+ * to decide wadeable vs impassable, so what you SEE is what blocks you.
+ */
+function waterFill(d: TileDescription): number {
+  let rgb = mixRgb(WATER_SHALLOW, WATER_DEEP, d.depth);
+  if (d.water === "ford") rgb = mixRgb(rgb, FORD_TINT, 0.45);
+  return rgb;
 }
 
 /**
@@ -91,13 +129,15 @@ export class TerrainSystem {
   private _tilePipeline: string | null = null;
 
   /**
-   * Optional site override (overhaul M3): given a tile index, return a forced
-   * biome key (e.g. a town's paved ground) or null to fall through to the
-   * procedural noise biome. Assigned by the scene from the SiteManager so
-   * structured locations (tutorial glade, towns) read as built ground instead
-   * of whatever the noise happened to produce there.
+   * Optional tile-description hook (Milestone 6): given a tile index, return
+   * the world's single-source-of-truth description (biome, river depth,
+   * mountain passes, props, site structures) from the scene's solidity query.
+   * When wired, the renderer paints EXACTLY what blocks movement — depth-
+   * graded rivers, pass corridors through peaks, and site ground all come
+   * from the same module A* / steps / occlusion read. Unset = legacy noise
+   * biome path (defensive fallback only).
    */
-  public tileBiomeOverride?: (ix: number, iz: number) => string | null;
+  public tileDescribe?: (ix: number, iz: number) => TileDescription | null;
 
   /** Last painted grid anchor + viewport, so identical frames skip the repaint. */
   private lastAnchorX = Number.NaN;
@@ -155,22 +195,39 @@ export class TerrainSystem {
       for (let wy = y0; wy <= y1; wy += t) {
         const ix = Math.round(wx / t);
         const iz = Math.round(wy / t);
-        // Site override first (M3): structured ground (town/tutorial) wins over
-        // the procedural noise biome; null falls through to the natural world.
-        const forced = this.tileBiomeOverride?.(ix, iz);
-        const biome = getBiome(forced ?? biomeAt(wx + t / 2, wy + t / 2));
+        // Milestone 6: when wired, the solidity query is the SINGLE source of
+        // truth — the tile's biome, river depth, mountain pass, blocking
+        // props, and site ground all come from the same module A*, steps, and
+        // light occlusion read, so the renderer never paints a walkable lie.
+        // Null (query not built yet) falls back to the legacy noise biome.
+        const desc = this.tileDescribe ? this.tileDescribe(ix, iz) : null;
+        const biomeKey = desc ? desc.biome : biomeAt(wx + t / 2, wy + t / 2);
+        const biome = getBiome(biomeKey);
         if (!biome) continue; // defensive: never happens with the current table
-        this.drawTile(g, wx, wy, biome, ix, iz);
+        this.drawTile(g, wx, wy, biome, ix, iz, desc);
 
         // Track the biome under the player's exact tile (harshness/warden hooks).
         if (wx <= playerX && wx + t > playerX && wy <= playerY && wy + t > playerY) {
-          this.biomeKey = biome.key;
+          this.biomeKey = biomeKey;
         }
       }
     }
   }
 
-  /** Fill one tile: base color + stable grain + optional prop. */
+  /** Force the next render to repaint (e.g. the solidity cache was cleared
+   * after a site rebuild, or the tileDescribe hook was wired late). */
+  public invalidate(): void {
+    this.lastAnchorX = Number.NaN;
+    this.lastAnchorY = Number.NaN;
+  }
+
+  /**
+   * Fill one tile: base color (+ depth-graded water, mountain-pass trail),
+   * stable grain, and props. With a tile description (M6) the blocking-prop
+   * roll is gated on the solidity query's answer — the same hash, same salt —
+   * so every tree/boulder drawn is a tree/boulder that blocks, and no visible
+   * prop is ever walk-through.
+   */
   private drawTile(
     g: Phaser.GameObjects.Graphics,
     wx: number,
@@ -178,27 +235,61 @@ export class TerrainSystem {
     biome: BiomeDef,
     ix: number,
     iz: number,
+    desc: TileDescription | null,
   ): void {
     const t = this.tile;
+    const isWater = desc ? desc.water !== "none" : biome.key === "water";
 
-    // 1. Base ground.
-    g.fillStyle(hexToRgb(biome.color));
+    // 1. Base ground — rivers get the depth gradient instead of a flat fill.
+    g.fillStyle(desc && desc.water !== "none" ? waterFill(desc) : hexToRgb(biome.color));
     g.fillRect(wx, wy, t, t);
 
-    // 2. Grain: a handful of stable darker/lighter pixels so the ground has
-    //    texture without reading as noise. Subtle by design.
-    const dark = shade(biome.color, -0.1);
-    const light = shade(biome.color, 0.09);
-    for (let k = 0; k < 4; k++) {
-      const px = wx + 3 + Math.floor(rand2(ix, iz, k) * (t - 8));
-      const py = wy + 3 + Math.floor(rand2(ix, iz, k + 16) * (t - 8));
-      g.fillStyle(k % 2 === 0 ? dark : light);
-      g.fillRect(px, py, 3, 3);
+    // 2. Mountain pass: a warm saddle trail marks the walkable corridor
+    //    through impassable peaks (solidity agrees: pass = walkable).
+    if (desc && desc.pass) {
+      g.fillStyle(PASS_PATH);
+      g.fillRect(wx + 4, wy, t - 8, t);
+      g.fillStyle(PASS_PATH_LIGHT);
+      g.fillRect(wx + 8, wy + 6, t - 16, t - 12);
     }
 
-    // 3. Prop, when this tile's hashed roll lands under the biome's density.
-    if (biome.prop !== "none" && rand2(ix, iz, 999) < biome.propDensity) {
-      this.drawProp(g, biome.prop, wx, wy, ix, iz);
+    // 3. Ford stones: wadeable river tiles get a few bright crossing stones,
+    //    so "you can cross here" reads before the player steps in.
+    if (desc && desc.water === "ford") {
+      g.fillStyle(0x9fb4ba);
+      for (let k = 0; k < 3; k++) {
+        const px = wx + 6 + Math.floor(rand2(ix, iz, 161 + k) * (t - 14));
+        const py = wy + 6 + Math.floor(rand2(ix, iz, 171 + k) * (t - 14));
+        g.fillRect(px, py, 5, 3);
+      }
+    }
+
+    // 4. Grain (land only): a handful of stable darker/lighter pixels so the
+    //    ground has texture without reading as noise. Subtle by design.
+    if (!isWater) {
+      const dark = shade(biome.color, -0.1);
+      const light = shade(biome.color, 0.09);
+      for (let k = 0; k < 4; k++) {
+        const px = wx + 3 + Math.floor(rand2(ix, iz, k) * (t - 8));
+        const py = wy + 3 + Math.floor(rand2(ix, iz, k + 16) * (t - 8));
+        g.fillStyle(k % 2 === 0 ? dark : light);
+        g.fillRect(px, py, 3, 3);
+      }
+    }
+
+    // 5. Prop, when this tile's hashed roll lands under the biome's density.
+    //    Blocking props (tree/cactus/boulder) draw EXACTLY when the solidity
+    //    query says the tile is prop-solid (identical roll + salt 999); soft
+    //    scatter (waves/reeds/sparkles/pebbles) keeps the plain density roll.
+    if (biome.prop !== "none") {
+      const roll = rand2(ix, iz, 999);
+      const blocks = SOLID_PROPS.has(biome.prop);
+      const show = blocks
+        ? desc
+          ? desc.propSolid
+          : roll < biome.propDensity
+        : roll < biome.propDensity;
+      if (show) this.drawProp(g, biome.prop, wx, wy, ix, iz);
     }
   }
 

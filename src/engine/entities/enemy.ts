@@ -415,6 +415,16 @@ export class Enemy {
     this.stepInDirection(sx, sy, durationMs, onDone);
   }
 
+  /**
+   * One cardinal-direction step with an externally chosen direction (M6):
+   * stepToward/stepAwayFrom pick the dominant axis blindly, but routing
+   * around world-solid tiles (rivers, peaks, forests, walls) is the combat
+   * system's job — it picks the direction and hands it back here.
+   */
+  public stepCardinal(sx: number, sy: number, durationMs: number, onDone: () => void): void {
+    this.stepInDirection(sx, sy, durationMs, onDone);
+  }
+
   /** Grid-snapped single-tile step in a cardinal direction. */
   private stepInDirection(sx: number, sy: number, durationMs: number, onDone: () => void): void {
     if (this.isStepping || !this.sprite) {

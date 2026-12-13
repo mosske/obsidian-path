@@ -110,3 +110,29 @@ export function findPath(
   }
   return null;
 }
+/**
+ * Spiral outward from (tx, tz) until a walkable tile is found — deterministic
+ * ring scan (Chebyshev rings, 1..maxRadius). Used when a tap lands on an
+ * impassable tile (deep river, peak, tree): the walk retargets to the nearest
+ * open ground instead of silently refusing the tap (Milestone 6, §2h).
+ */
+export function nearestWalkableTile(
+  tx: number,
+  tz: number,
+  maxRadius: number,
+  isWalkable: WalkabilityFn,
+): Tile | null {
+  if (isWalkable(tx, tz)) return { tx, tz };
+  for (let r = 1; r <= maxRadius; r++) {
+    // Walk the square ring of radius r: top edge, then sides, then bottom.
+    for (let dx = -r; dx <= r; dx++) {
+      if (isWalkable(tx + dx, tz - r)) return { tx: tx + dx, tz: tz - r };
+      if (r > 0 && isWalkable(tx + dx, tz + r)) return { tx: tx + dx, tz: tz + r };
+    }
+    for (let dz = -r + 1; dz <= r - 1; dz++) {
+      if (isWalkable(tx - r, tz + dz)) return { tx: tx - r, tz: tz + dz };
+      if (isWalkable(tx + r, tz + dz)) return { tx: tx + r, tz: tz + dz };
+    }
+  }
+  return null;
+}
