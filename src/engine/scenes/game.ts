@@ -46,6 +46,8 @@ import { getTownState } from "../gameState/townState";
 import { getQuestSystem } from "../gameState/quests";
 import { isWorldInputEnabled } from "../gameState/uiInput";
 import { getMinimapStore, minimapTileColor, type MinimapMarker } from "../gameState/minimap";
+import { getWorldSeed, setWorldSeed, DEFAULT_WORLD_SEED } from "../world/worldSeed";
+import { ensurePlayableWorldSeed } from "../world/seedCheck";
 
 /**
  * Fold every equipped item's bonuses into one ItemBonuses block (the shape the
@@ -173,6 +175,22 @@ export class GameScene extends Phaser.Scene {
     const size = this.viewportSize();
     this.viewW = size.w;
     this.viewH = size.h;
+
+    // World seed (Part B, §2i B1): the whole world — biomes, lakes, rivers,
+    // mountain passes, and (from B2 on) settlements and roads — is generated
+    // 100% procedurally from ONE seed string. A boot-time Load Game restores
+    // the save's own seed before the first noise sample is taken (legacy
+    // saves without the field fall back to the historical default world —
+    // the one they were generated under); every other boot is a New Game and
+    // rolls a FRESH random seed, validated playable (a connected continent
+    // around the tutorial glade) so a bad seed can never brick the run.
+    if (peekPendingLoad()) {
+      const pendingRec = SaveManager.getSave(peekPendingLoad() ?? "");
+      const pendingSeed = pendingRec?.data.worldSeed;
+      setWorldSeed(pendingSeed && pendingSeed.trim() ? pendingSeed : DEFAULT_WORLD_SEED);
+    } else {
+      ensurePlayableWorldSeed();
+    }
 
     // Transient feedback (shake/flash/sparks). Created first and shared by both
     // the player and combat systems, so being struck fires onHit() here — which
@@ -1701,6 +1719,9 @@ export class GameScene extends Phaser.Scene {
       // Part A (§2i A4): the full quest registry (journal) travels too —
       // additive field; pre-A4 saves simply lack it and restore the slot.
       questRegistry: getQuestSystem().exportRegistryPayload(),
+      // Part B (§2i B1): the world seed this run was generated from —
+      // restoring the save re-keys every noise field to it.
+      worldSeed: getWorldSeed(),
     };
     const thumbnail = this.captureThumbnail();
     const rec = detail.overwriteId
@@ -1739,6 +1760,19 @@ export class GameScene extends Phaser.Scene {
   private async applySave(rec: SaveSlotRecord): Promise<void> {
     if (!this.player || !this.combat || !this.lighting || !this.gameManager || !this.director) return;
     const d = rec.data;
+    // World seed (Part B, §2i B1): re-key every noise field to the saved
+    // world BEFORE anything samples it — terrain, sites, solidity, and the
+    // re-seat below must all describe THAT world. Pre-B1 saves (no field)
+    // restore the historical default world, the one they were generated
+    // under. A seed change repaints everything: drop the memoized solidity
+    // answers and force terrain + minimap repaints from the new truth.
+    const savedSeed = d.worldSeed && d.worldSeed.trim() ? d.worldSeed : DEFAULT_WORLD_SEED;
+    const seedChanged = savedSeed !== getWorldSeed();
+    if (seedChanged) {
+      setWorldSeed(savedSeed);
+      this.solidity?.clearCache();
+      this.terrain?.invalidate();
+    }
     // Stores first — the character payload re-bakes the sprite and re-applies
     // stats through the scene's onChange hook; the inventory replaces the
     // owned list + paper-doll slots wholesale.
@@ -1773,6 +1807,15 @@ export class GameScene extends Phaser.Scene {
         this.solidity?.clearCache();
         this.terrain?.invalidate();
       }
+    } else if (seedChanged) {
+      // Part B (§2i B1): the world seed changed but the save carries no town
+      // (pre-M3 save) — the current town belongs to the OLD world and may not
+      // even exist under the restored one. Re-roll a town under the new seed.
+      getTownState().resetTown();
+      const town = getTownState().ensureTown();
+      await this.siteManager?.rebuild(generateSites(town, town.name));
+      this.solidity?.clearCache();
+      this.terrain?.invalidate();
     }
     // Player: position, vitality, alive.
     this.player.moveTo(d.x ?? 0, d.y ?? 0);

@@ -123,6 +123,14 @@ export interface SavePayload {
    * legacy field (or neither).
    */
   questRegistry?: QuestRegistryPayload;
+  /**
+   * World seed (Part B, §2i B1): the seed this run's world was generated
+   * from. Restoring a save re-keys every noise field to it BEFORE anything
+   * rebuilds, so the loaded run lands on the exact world it was saved in.
+   * Optional — pre-B1 saves (no field) fall back to the historical default
+   * world, which is what they were generated under.
+   */
+  worldSeed?: string;
 }
 
 /** One named save slot record. */

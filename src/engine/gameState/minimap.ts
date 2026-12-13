@@ -14,7 +14,7 @@
  * player can never lose the way back from the outskirts.
  */
 
-import { getBiome } from "../systems/biomes";
+import { getBiome, waterRingRgb, WATER_FORD } from "../systems/biomes";
 import type { TileDescription } from "../world/solidity";
 
 /** A wayfinding marker: tile offset from the player + display label. */
@@ -78,11 +78,10 @@ function darken(color: number, f: number): number {
   return (r << 16) | (g << 8) | b;
 }
 
-// River palette: banks = the water biome's detail tone, bed = deep navy.
-const WATER_SHALLOW = hexToRgb("#2d7d9a");
-const WATER_DEEP = 0x0b3346;
-/** Wadable stretch: slightly warm + bright, so fords read as crossable. */
-const FORD_TINT = 0x3f7d8a;
+// Water palette (Part B §2i B1 depth rings): shared with the terrain renderer
+// through biomes.ts — `waterRingRgb` (shore -> mid -> deep) + `WATER_FORD` —
+// so the world and the corner map grade water identically by construction.
+const FORD_TINT = hexToRgb(WATER_FORD);
 /** Walkable saddle trail through the peaks. */
 const PASS_COLOR = "#b3a276";
 /** Bare peak rock — a touch darker than the mountain biome ground. */
@@ -90,14 +89,15 @@ const MOUNTAIN_COLOR = "#6f6b60";
 
 /**
  * The minimap cell color for one tile description — graded for a ~4px cell:
- * rivers shade by depth (darker = deeper = impassable), fords brighten
- * (wadeable), mountain passes read as a warm trail, and blocking props /
- * structures darken their tile so obstacles pop out of the palette.
+ * water shades through the shared depth-ring gradient (bright shore shelf ->
+ * near-black deeps = impassable), fords brighten (wadeable), mountain passes
+ * read as a warm trail, and blocking props / structures darken their tile so
+ * obstacles pop out of the palette.
  */
 export function minimapTileColor(d: TileDescription): string {
   let rgb: number;
   if (d.water !== "none") {
-    rgb = mixRgb(WATER_SHALLOW, WATER_DEEP, d.depth);
+    rgb = waterRingRgb(d.depth);
     if (d.water === "ford") rgb = mixRgb(rgb, FORD_TINT, 0.45);
   } else if (d.pass) {
     rgb = hexToRgb(PASS_COLOR);

@@ -70,6 +70,56 @@ export function getBiome(key: string): BiomeDef | undefined {
   return BIOMES[key];
 }
 
+// --- Water depth rings (Part B, §2i B1) -----------------------------------------
+//
+// Water reads in three depth rings — a bright shore shelf hugging the coast,
+// mid water, and near-black deeps — so continents carry visible depth
+// gradients in BOTH the terrain renderer and the minimap (they share this
+// palette; neither keeps its own copy). The ring a tile sits in comes from
+// solidity.describeTile's 0..1 depth — rivers: bed = 1, banks ≈ 0.25; ocean:
+// shelf ≈ 0.3, abyss = 1 — the exact gradient collision uses, so what you SEE
+// is what blocks you.
+
+/** Shore shelf — the bright ring at the waterline. */
+export const WATER_SHORE = "#4aa3bd";
+/** Mid water — the body color between shelf and deeps. */
+export const WATER_MID = "#1d5c73";
+/** Deeps — the near-black navy of river beds and open ocean. */
+export const WATER_DEEP = "#0b3346";
+/** Ford stretch — a warm brightening over wadeable river tiles. */
+export const WATER_FORD = "#3f7d8a";
+
+const WATER_SHORE_RGB = parseInt(WATER_SHORE.slice(1), 16);
+const WATER_MID_RGB = parseInt(WATER_MID.slice(1), 16);
+const WATER_DEEP_RGB = parseInt(WATER_DEEP.slice(1), 16);
+
+/** Channel-wise lerp between two packed colors; t=0 -> a, t=1 -> b. */
+function mixRgb(a: number, b: number, t: number): number {
+  const f = Math.min(1, Math.max(0, t));
+  const ar = (a >> 16) & 255;
+  const ag = (a >> 8) & 255;
+  const ab = a & 255;
+  const br = (b >> 16) & 255;
+  const bg = (b >> 8) & 255;
+  const bb = b & 255;
+  return (
+    (Math.round(ar + (br - ar) * f) << 16) |
+    (Math.round(ag + (bg - ag) * f) << 8) |
+    Math.round(ab + (bb - ab) * f)
+  );
+}
+
+/**
+ * The water color for a tile's depth, graded through the three rings:
+ * shore -> mid over depth 0..0.45, mid -> deep over 0.45..1.
+ */
+export function waterRingRgb(depth: number): number {
+  const d = Math.min(1, Math.max(0, depth));
+  return d < 0.45
+    ? mixRgb(WATER_SHORE_RGB, WATER_MID_RGB, d / 0.45)
+    : mixRgb(WATER_MID_RGB, WATER_DEEP_RGB, (d - 0.45) / 0.55);
+}
+
 /** Corruption above this reads as Veil-touched ground. */
 const VEIL_THRESHOLD = 0.52;
 

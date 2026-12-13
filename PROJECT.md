@@ -409,7 +409,34 @@ collision, turn-based combat, and save/load stay intact throughout.
 - **B1 · Coherent terrain**: lower elevation/moisture noise frequency so tiles
   stop reading as 1×1 confetti; regions group into plains, forest clusters,
   mountain ranges with passes, cohesive seas/lakes/rivers with proper
-  deep→mid→shore depth rings.
+  deep→mid→shore depth rings. ✅ IMPLEMENTED
+  - **Candidate-B frequencies** (`noise.ts`): height 0.0006 / moisture 0.0007 /
+    temperature 0.0005 / corruption 0.0035 / pass 0.0011 (~30× stretch vs the
+    confetti scales) — tuning harness: transition rate 149.6% → 60.0%, plains
+    consolidated from 1,326 confetti specks into 87 coherent components (mean
+    61, largest 994), ~30 mountain ranges, cohesive lakes/rivers.
+  - **One world seed drives everything** (`world/worldSeed.ts`): every noise
+    field is derived from a single seed string; fields rebuild lazily when the
+    seed changes (`ensureFields()` guards every sample). New Game rolls a
+    **fresh random seed** validated playable by a BFS over the real solidity
+    grid (`world/seedCheck.ts`: connected continent around the glade + enough
+    comfortable land in the town ring; resample loop, default-world fallback
+    so New Game can never brick). Saves carry their seed
+    (`SavePayload.worldSeed`, additive); restoring re-keys BEFORE any rebuild
+    (boot-time load at `create()` top; mid-session load in `applySave`
+    clears the solidity cache, forces terrain/minimap repaints, and re-rolls
+    the town when a pre-M3 save's world seed replaces the live one).
+  - **Depth rings** (`biomes.ts` → shared by `terrain.ts` + `minimap.ts`):
+    `waterRingRgb(depth)` grades shore `#4aa3bd` → mid `#1d5c73` → deeps
+    `#0b3346` over the solidity query's 0..1 depth (rivers: bed 1 / banks
+    ≈0.25; ocean: shelf ≈0.3 / abyss 1) — what you SEE is what blocks you;
+    fords warm-brighten. Both renderers now import ONE palette (no copies).
+  - **Pass threshold** raised 0.37 → 0.48 for the new frequencies — rarer,
+    meaningful corridors through continental ranges (harness: 8/8 town
+    placements, 200/200 glade-reachability).
+  - Runtime-verified: seed determinism (same seed → identical tiles; 1182/
+    1600 tiles differ across seeds), ring monotonicity, playability rolls
+    (~160ms/seed, first-attempt success on test seeds).
 - **B2 · Settlements & roads**: 2–4 major cities per biome + towns/villages,
   connected by a hierarchical road network (wide stone main roads city↔city,
   narrower dirt paths branching to towns/villages) — rendered + walkable.
@@ -480,7 +507,9 @@ the-obsidian-path/
     │   │   ├── sites.ts      # pure Site/SiteObject data: tutorial glade + random town, pickTownTile
     │   │   ├── SiteManager.ts # props/labels/dummies/portal light, safe-zone + biome queries, NPC taps
     │   │   ├── pathfind.ts   # NEW (M4/M6): 4-way A* + nearestWalkableTile (walkability probe seam)
-    │   │   └── solidity.ts   # NEW (M6): pure collision truth — rivers/mountains/props/structures → TileDescription + cached query
+    │   │   ├── solidity.ts   # NEW (M6): pure collision truth — rivers/mountains/props/structures → TileDescription + cached query
+    │   │   ├── worldSeed.ts  # NEW (B1): world-seed registry — one seed string drives every noise field (pure, SSR-safe)
+    │   │   └── seedCheck.ts  # NEW (B1): BFS playability gate — New Game rolls fresh random seeds until a connected continent + town-ring land passes
     │   ├── items/
     │   │   ├── item.ts   # ItemDef templates + ItemLight + ConsumableEffect (heal/buff)
     │   │   └── shop.ts   # NEW (M3b): pure vendor stock + buyItem (gold check → spend → add, refund-safe)
@@ -525,6 +554,21 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **PART B1 — Coherent terrain + per-run world seeds (§2i)** — shipped:
+  - **Candidate-B noise frequencies** (harness-validated: 149.6% → 60.0%
+    transition rate, 87 coherent plains components, ~30 mountain ranges) —
+    biomes read as landscapes, not confetti.
+  - **One seed per world**: New Game rolls a fresh random seed, BFS-validated
+    playable (`world/seedCheck.ts`) before the first sample; saves carry
+    `worldSeed`; restores re-key the fields (boot + mid-session paths), with
+    town re-roll for pre-M3 saves landing on a changed seed. Legacy saves
+    fall back to the historical default world.
+  - **Shared water depth rings** — `waterRingRgb` (shore → mid → deeps) in
+    `biomes.ts`, consumed by BOTH the terrain renderer and the minimap (their
+    private palettes deleted); pass threshold 0.37 → 0.48.
+  - Verified: typecheck 0 errors, `next build` green (`/` still static
+    prerender), 15/15 runtime seed-pipeline checks (determinism, ring
+    monotonicity, playability rolls ~160ms).
 - [x] **UPGRADE M6 — Solidity grid, rivers & mountains + minimap/wayfinding (§2h)** — shipped:
   - **Single-source-of-truth collision** (new pure `world/solidity.ts`, no Phaser):
     `describeTile(ix, iz)` → `TileDescription {biome, water: none|shallow|deep|ford,

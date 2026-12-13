@@ -45,8 +45,13 @@ const RIVER_DEEP = 0.013; // |channel| below this = deep bed (impassable unless 
 const RIVER_SHALLOW = 0.034; // below this = wadeable bank
 /** Ford field high enough to make a deep riverbed crossable. */
 const FORD_THRESHOLD = 0.42;
-/** Pass field high enough to carve a walkable corridor through mountains. */
-const PASS_THRESHOLD = 0.37;
+/**
+ * Pass field high enough to carve a walkable corridor through mountains.
+ * Part B (§2i B1): raised 0.37 -> 0.48 alongside the Candidate-B frequencies —
+ * continental mountain ranges need rarer, more meaningful passes (validated:
+ * 8/8 town placements + 200/200 glade-reachability under the B1 harness).
+ */
+const PASS_THRESHOLD = 0.48;
 /** Veil corruption threshold — mirrored from biomes.ts (Veil ground is flat and open). */
 const VEIL_THRESHOLD = 0.52;
 /** Props that block movement (soft scatter never does). Exported so the

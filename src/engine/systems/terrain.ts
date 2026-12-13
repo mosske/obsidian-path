@@ -1,5 +1,12 @@
 import * as Phaser from "phaser";
-import { biomeAt, getBiome, type BiomeDef, type PropKind } from "./biomes";
+import {
+  biomeAt,
+  getBiome,
+  waterRingRgb,
+  WATER_FORD,
+  type BiomeDef,
+  type PropKind,
+} from "./biomes";
 import { SOLID_PROPS, type TileDescription } from "../world/solidity";
 
 /** Convert a "#rrggbb" hex string to a Phaser 0xRRGGBB color number. */
@@ -42,12 +49,11 @@ function rand2(ix: number, iz: number, k: number): number {
   return hash2(ix + k * 1013, iz - k * 613);
 }
 
-// River palette (mirrors gameState/minimap.ts so the world and the corner map
-// grade water the same way): banks = the water biome's detail tone, bed = deep
-// navy, fords = a slightly warm brightening (wadeable, readable).
-const WATER_SHALLOW = 0x2d7d9a;
-const WATER_DEEP = 0x0b3346;
-const FORD_TINT = 0x3f7d8a;
+// Water palette (Part B §2i B1): the world renderer and the minimap now share
+// ONE depth-ring palette — `waterRingRgb` in biomes.ts (shore -> mid -> deep)
+// plus `WATER_FORD` — so neither file keeps its own copy and they can never
+// drift apart. Ford tint is resolved through the shared hex constant below.
+const FORD_TINT = hexToRgb(WATER_FORD);
 /** Walkable saddle trail through impassable peaks (mountain pass corridors). */
 const PASS_PATH = 0xb3a276;
 const PASS_PATH_LIGHT = 0xc9b98a;
@@ -69,12 +75,13 @@ function mixRgb(a: number, b: number, t: number): number {
 }
 
 /**
- * Depth-graded river/ocean fill (Milestone 6): shallower water reads lighter,
- * the bed reads near-black navy — the exact gradient the solidity query uses
- * to decide wadeable vs impassable, so what you SEE is what blocks you.
+ * Depth-graded river/ocean fill (Part B §2i B1 depth rings): the shared
+ * waterRingRgb gradient (bright shore shelf -> mid water -> near-black deeps)
+ * over the solidity query's 0..1 depth — the exact gradient collision uses, so
+ * what you SEE is what blocks you. Fords warm-brighten (wadeable, readable).
  */
 function waterFill(d: TileDescription): number {
-  let rgb = mixRgb(WATER_SHALLOW, WATER_DEEP, d.depth);
+  let rgb = waterRingRgb(d.depth);
   if (d.water === "ford") rgb = mixRgb(rgb, FORD_TINT, 0.45);
   return rgb;
 }
