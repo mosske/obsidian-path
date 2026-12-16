@@ -8,6 +8,16 @@ import {
   buildSiteSoliditySet,
 } from "./sites";
 import { TILE } from "../systems/terrain";
+import {
+  type BuildingSpec,
+  type FurnitureItem,
+  type WallStyle,
+  type RoofStyle,
+  doorTile,
+  buildingAllTiles,
+} from "./buildings";
+import { hashString } from "./settlements";
+import { bakeNpcTexture, npcTextureKey, type NpcKind } from "../assets/npcSprites";
 import type { CombatSystem } from "../combat/combatSystem";
 import type { LightSourceRegistry } from "../systems/LightSourceRegistry";
 import type { LightingSystem } from "../systems/LightingSystem";
@@ -72,6 +82,21 @@ const PORTAL_LIGHT_KEY = "site:portal";
 /** Distance (px) at which proximity labels fade fully in. */
 const LABEL_RADIUS = 176;
 
+/** Wall-band palettes per wall style (top-down wall ring, B3b). */
+const WALL_PAL: Record<WallStyle, { base: number; shade: number; joint: number; frame: number }> = {
+  plaster: { base: 0xd9cbae, shade: 0xbfae8c, joint: 0x8a7a5c, frame: 0x6b4a2f },
+  stone: { base: 0x948d80, shade: 0x7d766a, joint: 0x5c574f, frame: 0x6f6a60 },
+  timber: { base: 0x8a6844, shade: 0x6f5236, joint: 0x4f3b26, frame: 0x54402a },
+};
+
+/** Roof palettes per roof style (base = lit slope, shade = dark slope). */
+const ROOF_PAL: Record<RoofStyle, { base: number; shade: number; dark: number; light: number }> = {
+  thatch: { base: 0xb8963e, shade: 0x9a7c30, dark: 0x6f5820, light: 0xd8ba60 },
+  tile: { base: 0xa8503a, shade: 0x8a3e2c, dark: 0x5f2a1c, light: 0xc97050 },
+  shingle: { base: 0x75644e, shade: 0x5c4e3e, dark: 0x443828, light: 0x93816a },
+  slate: { base: 0x556676, shade: 0x42525f, dark: 0x2f3d48, light: 0x71859a },
+};
+
 export class SiteManager {
   private readonly scene: Phaser.Scene;
   private readonly opts: SiteManagerOptions;
@@ -107,6 +132,23 @@ export class SiteManager {
    * tile-by-tile (roads paint over fields through the same seam).
    */
   private groundTiles: Map<string, string> = new Map();
+
+  /**
+   * Enterable multi-tile buildings (Part B §2i B3b): each carries its wall
+   * layer and roof layer as separate Graphics so the roof-cutaway can lift
+   * the roof (alpha 0) and fade the walls (alpha ~0.45) while the hero is
+   * inside, revealing the furnished interior drawn underneath.
+   */
+  private buildings: {
+    spec: BuildingSpec;
+    walls: Phaser.GameObjects.Graphics;
+    roof: Phaser.GameObjects.Graphics;
+    inside: boolean;
+  }[] = [];
+  /** O(1) footprint-tile -> building index lookup for the cutaway test. */
+  private buildingByTile: Map<string, number> = new Map();
+  /** Point-light keys attached by buildings (hearth fires) — detached on teardown. */
+  private lightKeys: string[] = [];
 
   /** Portal object data (first portal found; M3 has exactly one). */
   private portal: { tx: number; tz: number; x: number; y: number } | null = null;
@@ -254,6 +296,9 @@ export class SiteManager {
         this.groundTiles.set(`${g.tx},${g.tz}`, g.ground);
       }
     }
+    // Reset the enterable-building layers (rebuild swaps the whole world).
+    this.buildings.length = 0;
+    this.buildingByTile.clear();
     const dummySpots: { x: number; y: number }[] = [];
 
     for (const site of this.sites) {
@@ -270,7 +315,10 @@ export class SiteManager {
             this.buildPortal(x, y, obj);
             break;
           case "house":
-            this.buildHouse(x, y);
+            // Enterable multi-tile house/hut when it carries a spec (B3b);
+            // legacy single-tile facade otherwise.
+            if (obj.b) this.buildBuilding(obj);
+            else this.buildHouse(x, y);
             break;
           case "well":
             this.buildWell(x, y);
@@ -280,7 +328,12 @@ export class SiteManager {
             break;
           // --- Settlement fabric (Part B §2i B2) -------------------------------
           case "inn":
-            this.buildInn(x, y, obj);
+            if (obj.b) this.buildBuilding(obj);
+            else this.buildInn(x, y, obj);
+            break;
+          case "shop":
+            // Enterable shop building (B3b): footprint + furnished interior.
+            if (obj.b) this.buildBuilding(obj);
             break;
           case "stable":
             this.buildStable(x, y);
@@ -335,10 +388,17 @@ export class SiteManager {
     this.interactives.length = 0;
     this.questBangs.length = 0;
     this.groundTiles.clear();
+    this.buildings.length = 0;
+    this.buildingByTile.clear();
     this.portal = null;
     this._portalArmed = true;
     this.opts.pointLights.detach(PORTAL_LIGHT_KEY);
     this.opts.invalidateLight?.(PORTAL_LIGHT_KEY);
+    for (const key of this.lightKeys) {
+      this.opts.pointLights.detach(key);
+      this.opts.invalidateLight?.(key);
+    }
+    this.lightKeys.length = 0;
   }
 
   /** Full disposal (scene destroy). */
@@ -361,6 +421,21 @@ export class SiteManager {
       const d = Math.hypot(player.x - l.x, player.y - l.y);
       const target = d < LABEL_RADIUS ? 1 : 0;
       l.text.setAlpha(l.text.alpha + (target - l.text.alpha) * 0.18);
+    }
+
+    // Roof cutaway (B3b): the building the hero stands in lifts its roof and
+    // fades its walls, revealing the furnished interior underneath. One map
+    // lookup per frame; alpha flips only on enter/exit edges.
+    const pTile = worldToTile(player.x, player.y);
+    const standingIdx = this.buildingByTile.get(`${pTile.tx},${pTile.tz}`);
+    for (let i = 0; i < this.buildings.length; i++) {
+      const b = this.buildings[i];
+      const inside = standingIdx === i;
+      if (inside !== b.inside) {
+        b.inside = inside;
+        b.roof.setAlpha(inside ? 0 : 1);
+        b.walls.setAlpha(inside ? 0.45 : 1);
+      }
     }
 
     const portal = this.portal;
@@ -786,27 +861,684 @@ export class SiteManager {
     this.track(this.lightify(g));
   }
 
+  // --- Enterable multi-tile buildings (Part B §2i B3b) ---------------------------
+  //
+  // Ultima VII / Tibia-style: every house, hut, shop, and tavern is a real
+  // building — styled wall ring (plaster / stone / timber), patterned roof
+  // (thatch / tile / shingle / slate) with ridge, gable, and chimney, a door
+  // that protrudes on its side, and a furnished interior underneath (floor,
+  // rugs, partitions, beds, tables, shelves, counters, bars, hearths). The
+  // three layers stack interior (depth 0) < walls (1) < roof (11): the roof
+  // hides its occupant like a real lid, and update()'s cutaway lifts it
+  // (alpha 0) while fading the walls (0.45) as the hero steps inside.
+  // Solidity already agrees — sites.ts unions `buildingSolidTiles` into the
+  // site-solid map, so what you see is exactly what blocks you.
+
+  /** Deterministic per-building tile hash for texture variation. */
+  private static bhash(spec: BuildingSpec, tx: number, tz: number): number {
+    return (
+      (hashString(spec.id) ^ Math.imul(tx + 4096, 73856093) ^ Math.imul(tz + 4096, 19349663)) >>> 0
+    );
+  }
+
+  /** Top-left lighting: light band on top/left edges, shadow on bottom/right. */
+  private static blockLight(
+    g: Phaser.GameObjects.Graphics,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    light: number,
+    dark: number,
+  ): void {
+    g.fillStyle(light, 1);
+    g.fillRect(x, y, w, 3);
+    g.fillRect(x, y, 3, h);
+    g.fillStyle(dark, 1);
+    g.fillRect(x, y + h - 3, w, 3);
+    g.fillRect(x + w - 3, y, 3, h);
+  }
+
+  private buildBuilding(obj: SiteObject): void {
+    const spec = obj.b;
+    if (!spec) return;
+    const { x: px, y: py } = tileToWorld(spec.tx, spec.tz);
+    const pw = spec.w * TILE;
+    const ph = spec.h * TILE;
+    const index = this.buildings.length;
+
+    // Interior: floor, rugs, partitions, furniture (under everything).
+    const inner = this.scene.add.graphics();
+    this.drawInterior(inner, spec, px, py, pw, ph);
+    inner.setDepth(0);
+    this.track(this.lightify(inner));
+
+    // Wall ring + door + windows (fades to 0.45 while the hero is inside).
+    const walls = this.scene.add.graphics();
+    this.drawWalls(walls, spec, px, py, pw, ph);
+    walls.setDepth(1);
+    this.track(this.lightify(walls));
+
+    // Roof lid: pattern + ridge + gable + chimney (alpha 0 while inside).
+    const roof = this.scene.add.graphics();
+    this.drawRoof(roof, spec, px, py, pw, ph);
+    roof.setDepth(11); // above the hero (10), below labels (12)
+    this.track(this.lightify(roof));
+
+    this.buildings.push({ spec, walls, roof, inside: false });
+    for (const key of buildingAllTiles(spec)) this.buildingByTile.set(key, index);
+
+    // Named public buildings (taverns, shops) get the proximity label.
+    const name = spec.name ?? obj.text;
+    if (name && (spec.kind === "inn" || spec.kind === "shop")) {
+      const t = this.scene.add
+        .text(px + pw / 2, py - 34, name, {
+          fontFamily: "monospace",
+          fontSize: "11px",
+          color: spec.kind === "inn" ? "#f0d9a8" : "#d9e7f0",
+          backgroundColor: "rgba(10,10,14,0.72)",
+          padding: { x: 5, y: 3 },
+        })
+        .setOrigin(0.5, 1)
+        .setDepth(12)
+        .setAlpha(0);
+      this.track(t);
+      this.labels.push({ text: t, x: px + pw / 2, y: py - 30 });
+    }
+  }
+
+  /** Interior: floor style, rug overlays, partition runs, furniture pieces. */
+  private drawInterior(
+    g: Phaser.GameObjects.Graphics,
+    spec: BuildingSpec,
+    px: number,
+    py: number,
+    pw: number,
+    ph: number,
+  ): void {
+    const FLOOR: Record<string, { base: number; line: number; light: number }> = {
+      boards: { base: 0x8a6a42, line: 0x6a4e2e, light: 0x9a7a50 },
+      stone: { base: 0x9a948a, line: 0x787266, light: 0xaca69c },
+      dirt: { base: 0x7a6242, line: 0x68523a, light: 0x8a7250 },
+    };
+    const fp = FLOOR[spec.interior.floor] ?? FLOOR.boards;
+
+    // Floor base + per-tile texture.
+    g.fillStyle(fp.base, 1);
+    g.fillRect(px, py, pw, ph);
+    for (let tz = 0; tz < spec.h; tz++) {
+      for (let tx = 0; tx < spec.w; tx++) {
+        const { x, y } = tileToWorld(spec.tx + tx, spec.tz + tz);
+        const h = SiteManager.bhash(spec, spec.tx + tx, spec.tz + tz);
+        if (spec.interior.floor === "boards") {
+          g.fillStyle(fp.line, 1);
+          g.fillRect(x, y + 10, TILE, 2);
+          g.fillRect(x, y + 32, TILE, 2);
+          g.fillRect(x, y + 54, TILE, 2);
+          // Staggered plank-end seams.
+          g.fillStyle(fp.light, 1);
+          g.fillRect(x + ((h >> 3) % 40) + 8, y + 2, 2, 8);
+          g.fillRect(x + ((h >> 7) % 40) + 8, y + 34, 2, 18);
+        } else if (spec.interior.floor === "stone") {
+          g.fillStyle(fp.line, 1);
+          g.fillRect(x, y + 21, TILE, 2);
+          g.fillRect(x, y + 42, TILE, 2);
+          g.fillRect(x + 21, y, 2, 21);
+          g.fillRect(x + 42 + ((h >> 5) % 8) - 4, y + 23, 2, 19);
+          g.fillRect(x + 10 + ((h >> 9) % 40), y + 44, 2, 20);
+          if ((h & 7) === 0) {
+            g.fillStyle(fp.light, 1);
+            g.fillRect(x + 4, y + 4, 14, 12); // a lighter flag
+          }
+        } else {
+          // dirt speckles
+          for (let i = 0; i < 4; i++) {
+            g.fillStyle(i % 2 === 0 ? fp.line : fp.light, 1);
+            g.fillRect(x + ((h >> (i * 4)) % 52) + 4, y + ((h >> (i * 5 + 2)) % 52) + 4, 4, 3);
+          }
+        }
+      }
+    }
+
+    // Rug overlays (walkable dressing): border + inner motif.
+    const RUGS = [
+      { base: 0x8a3b3b, trim: 0xd9b36c },
+      { base: 0x3b5a8a, trim: 0xc4b494 },
+      { base: 0x3b7a4a, trim: 0xd9b36c },
+    ];
+    for (const r of spec.interior.rugs) {
+      const { x, y } = tileToWorld(spec.tx + r.tx, spec.tz + r.tz);
+      const rw = r.w * TILE;
+      const rh = r.h * TILE;
+      const pal = RUGS[r.variant % RUGS.length];
+      g.fillStyle(pal.base, 1);
+      g.fillRect(x + 4, y + 4, rw - 8, rh - 8);
+      g.fillStyle(pal.trim, 1);
+      g.fillRect(x + 4, y + 4, rw - 8, 3);
+      g.fillRect(x + 4, y + rh - 7, rw - 8, 3);
+      g.fillRect(x + 4, y + 4, 3, rh - 8);
+      g.fillRect(x + rw - 7, y + 4, 3, rh - 8);
+      g.fillRect(x + rw / 2 - 8, y + rh / 2 - 8, 16, 16); // center motif
+      g.fillStyle(pal.base, 1);
+      g.fillRect(x + rw / 2 - 4, y + rh / 2 - 4, 8, 8);
+    }
+
+    // Partition runs (interior walls; gapAt stays open — matches solidity).
+    for (const p of spec.interior.partitions) {
+      for (let c = p.from; c <= p.to; c++) {
+        if (p.gapAt !== undefined && c === p.gapAt) continue;
+        const tx = p.axis === "h" ? spec.tx + c : spec.tx + p.cross;
+        const tz = p.axis === "h" ? spec.tz + p.cross : spec.tz + c;
+        const { x, y } = tileToWorld(tx, tz);
+        g.fillStyle(0xc4b494, 1); // plaster interior wall
+        g.fillRect(x, y, TILE, TILE);
+        g.fillStyle(0x6b4a2f, 1); // timber trim
+        g.fillRect(x, y, TILE, 6);
+        g.fillRect(x + 8, y, 5, TILE);
+        g.fillRect(x + TILE - 13, y, 5, TILE);
+        SiteManager.blockLight(g, x, y, TILE, TILE, 0xd6c8a8, 0x8a7a5a);
+      }
+    }
+
+    // Furniture pieces (painter order: as generated, solids last-ish).
+    for (const f of spec.interior.furniture) this.drawFurniture(g, spec, f);
+
+    // Hearth fire → registered warm point light (reads at night, flickers).
+    for (const f of spec.interior.furniture) {
+      if (f.kind !== "hearth") continue;
+      const { x, y } = tileToWorld(spec.tx + f.tx, spec.tz + f.tz);
+      const key = `hearth-${spec.id}`;
+      this.opts.pointLights.attach(key, {
+        x: x + TILE / 2,
+        y: y + TILE / 2,
+        radius: 95,
+        color: 0xf0a03c,
+        intensity: 0.5,
+        flicker: { amplitude: 0.18, speed: 3.1 },
+      });
+      this.lightKeys.push(key);
+    }
+  }
+
+  /** One furniture piece at its footprint-relative tiles, chunky + lit. */
+  private drawFurniture(
+    g: Phaser.GameObjects.Graphics,
+    spec: BuildingSpec,
+    f: FurnitureItem,
+  ): void {
+    const { x, y } = tileToWorld(spec.tx + f.tx, spec.tz + f.tz);
+    const w = f.w * TILE;
+    const h = f.h * TILE;
+    const dark = 0x3a2c1e;
+    switch (f.kind) {
+      case "bed": {
+        g.fillStyle(0x5e422a, 1); // frame
+        g.fillRect(x + 4, y + 4, w - 8, h - 8);
+        g.fillStyle(0xd9d2c0, 1); // mattress
+        g.fillRect(x + 8, y + 8, w - 16, h - 16);
+        const BLANKET = [0x8a3b3b, 0x3b5a8a, 0x3b7a4a];
+        g.fillStyle(BLANKET[f.variant % 3], 1); // blanket over the foot
+        g.fillRect(x + 8, y + h * 0.45, w - 16, h * 0.55 - 8);
+        g.fillStyle(0xf0ead8, 1); // pillow at the head
+        g.fillRect(x + 12, y + 10, w - 24, 12);
+        SiteManager.blockLight(g, x + 4, y + 4, w - 8, h - 8, 0x7d5a3a, dark);
+        break;
+      }
+      case "table": {
+        g.fillStyle(dark, 1); // legs first (under the top)
+        g.fillRect(x + 8, y + h - 14, 8, 12);
+        g.fillRect(x + w - 16, y + h - 14, 8, 12);
+        g.fillStyle(0x7d5a3a, 1); // top
+        g.fillRect(x + 4, y + 8, w - 8, h - 18);
+        g.fillStyle(0x916c48, 1); // lit surface
+        g.fillRect(x + 4, y + 8, w - 8, 6);
+        g.fillStyle(dark, 1); // apron shadow
+        g.fillRect(x + 4, y + h - 16, w - 8, 6);
+        break;
+      }
+      case "chair": {
+        g.fillStyle(0x6b4a2f, 1);
+        g.fillRect(x + 18, y + 10, 28, 8); // backrest (faces down-table)
+        g.fillStyle(0x7d5a3a, 1);
+        g.fillRect(x + 16, y + 18, 32, 14); // seat
+        g.fillStyle(dark, 1);
+        g.fillRect(x + 18, y + 32, 6, 10); // legs
+        g.fillRect(x + 40, y + 32, 6, 10);
+        break;
+      }
+      case "shelf": {
+        g.fillStyle(0x4a3220, 1); // carcass
+        g.fillRect(x + 6, y + 4, w - 12, h - 8);
+        g.fillStyle(0x2a1f14, 1); // recessed back
+        g.fillRect(x + 10, y + 8, w - 20, h - 16);
+        const BOOKS = [0x8a3b3b, 0x3b5a8a, 0x3b7a4a, 0xd9a44a, 0x7a4a8a];
+        const bh = SiteManager.bhash(spec, spec.tx + f.tx, spec.tz + f.tz);
+        for (let row = 0; row < 2; row++) {
+          const sy = y + 12 + row * ((h - 20) / 2);
+          g.fillStyle(0x6b4a2f, 1); // shelf plank
+          g.fillRect(x + 10, sy + 14, w - 20, 4);
+          for (let b = 0; b < 4; b++) {
+            const c = BOOKS[(bh >> ((row * 4 + b) % 20)) % BOOKS.length];
+            g.fillStyle(c, 1); // book spines
+            g.fillRect(x + 13 + b * 9, sy, 6, 14);
+          }
+        }
+        SiteManager.blockLight(g, x + 6, y + 4, w - 12, h - 8, 0x6b4a2f, dark);
+        break;
+      }
+      case "counter":
+      case "bar": {
+        const isBar = f.kind === "bar";
+        g.fillStyle(isBar ? 0x54371f : 0x6b4a2f, 1); // front
+        g.fillRect(x + 4, y + 14, w - 8, h - 18);
+        g.fillStyle(isBar ? 0x7d5a3a : 0x9a7a50, 1); // lit top
+        g.fillRect(x + 4, y + 8, w - 8, 10);
+        g.fillStyle(dark, 1); // panel grooves
+        for (let i = 1; i < f.w; i++) g.fillRect(x + i * TILE - 2, y + 18, 3, h - 24);
+        g.fillRect(x + 8, y + h - 12, w - 16, 5);
+        if (isBar) {
+          // Mugs on the bar top.
+          g.fillStyle(0xc4b494, 1);
+          g.fillRect(x + 16, y + 2, 10, 8);
+          g.fillRect(x + w - 30, y + 2, 10, 8);
+          g.fillStyle(dark, 1);
+          g.fillRect(x + 26, y + 4, 3, 4); // handles
+          g.fillRect(x + w - 20, y + 4, 3, 4);
+        } else {
+          // Shop goods: small wares boxes on the counter.
+          const bh = SiteManager.bhash(spec, spec.tx + f.tx, spec.tz + f.tz);
+          const WARES = [0xd9a44a, 0x8a3b3b, 0x3b7a4a, 0xc4b494];
+          for (let i = 0; i < f.w; i++) {
+            g.fillStyle(WARES[(bh >> (i * 5)) % WARES.length], 1);
+            g.fillRect(x + i * TILE + 14, y + 2, 12, 8);
+            g.fillStyle(0x5e422a, 1);
+            g.fillRect(x + i * TILE + 14, y + 2, 12, 3);
+          }
+        }
+        SiteManager.blockLight(g, x + 4, y + 8, w - 8, h - 12, 0x9a7a50, dark);
+        break;
+      }
+      case "stool": {
+        g.fillStyle(0x7d5a3a, 1);
+        g.fillRect(x + 22, y + 22, 20, 8); // seat
+        g.fillStyle(dark, 1);
+        g.fillRect(x + 29, y + 30, 6, 12); // pedestal
+        g.fillRect(x + 24, y + 42, 16, 4); // base
+        break;
+      }
+      case "crate": {
+        g.fillStyle(0x8f6a46, 1);
+        g.fillRect(x + 8, y + 8, w - 16, h - 16);
+        g.fillStyle(0x5e422a, 1); // brace bands
+        g.fillRect(x + 8, y + 8, w - 16, 4);
+        g.fillRect(x + 8, y + h - 12, w - 16, 4);
+        g.fillRect(x + w / 2 - 2, y + 8, 4, h - 16);
+        SiteManager.blockLight(g, x + 8, y + 8, w - 16, h - 16, 0xa5805a, dark);
+        break;
+      }
+      case "barrel": {
+        g.fillStyle(0x7d5a3a, 1);
+        g.fillRect(x + 14, y + 6, w - 28, h - 12);
+        g.fillStyle(0x916c48, 1); // stave highlight
+        g.fillRect(x + 18, y + 6, 6, h - 12);
+        g.fillStyle(0x4a463e, 1); // iron bands
+        g.fillRect(x + 14, y + 12, w - 28, 4);
+        g.fillRect(x + 14, y + h - 18, w - 28, 4);
+        g.fillStyle(0x5e422a, 1); // lid rim
+        g.fillRect(x + 14, y + 6, w - 28, 4);
+        break;
+      }
+      case "hearth": {
+        g.fillStyle(0x7a756a, 1); // stone surround
+        g.fillRect(x + 4, y + 4, w - 8, h - 8);
+        g.fillStyle(0x5a5348, 1); // mortar speckle
+        g.fillRect(x + 10, y + 10, 12, 6);
+        g.fillRect(x + w - 24, y + 18, 12, 6);
+        g.fillStyle(0x241a12, 1); // firebox
+        g.fillRect(x + 12, y + 16, w - 24, h - 28);
+        // Fire: layered pixels (bottom-up: red, orange, gold core).
+        g.fillStyle(0xc23b2e, 1);
+        g.fillRect(x + 16, y + h - 20, w - 32, 6);
+        g.fillStyle(0xd9642a, 1);
+        g.fillRect(x + 20, y + h - 26, w - 40, 8);
+        g.fillStyle(0xf0a03c, 1);
+        g.fillRect(x + 24, y + h - 30, w - 48, 6);
+        g.fillStyle(0xffd166, 1);
+        g.fillRect(x + w / 2 - 5, y + h - 28, 10, 4);
+        g.fillStyle(0x5e422a, 1); // mantel
+        g.fillRect(x + 2, y + 4, w - 4, 6);
+        SiteManager.blockLight(g, x + 4, y + 4, w - 8, h - 8, 0x9a948a, 0x4a463e);
+        break;
+      }
+      case "plant": {
+        g.fillStyle(0x9a5a3a, 1); // terracotta pot
+        g.fillRect(x + 22, y + 34, 20, 14);
+        g.fillStyle(0x7a452c, 1);
+        g.fillRect(x + 22, y + 34, 20, 4);
+        g.fillStyle(0x2c5c38, 1); // foliage cluster
+        g.fillRect(x + 18, y + 16, 12, 12);
+        g.fillRect(x + 28, y + 10, 12, 14);
+        g.fillRect(x + 34, y + 20, 12, 10);
+        g.fillStyle(0x3b7a4a, 1); // lit leaves
+        g.fillRect(x + 30, y + 12, 6, 6);
+        g.fillRect(x + 20, y + 18, 5, 5);
+        break;
+      }
+      default:
+        break; // partition: drawn in the partitions pass
+    }
+  }
+
+  /** Wall ring: styled blocks, door assembly on its side, windows, parapet. */
+  private drawWalls(
+    g: Phaser.GameObjects.Graphics,
+    spec: BuildingSpec,
+    px: number,
+    py: number,
+    pw: number,
+    ph: number,
+  ): void {
+    const WALL: Record<string, { base: number; light: number; dark: number; trim: number }> = {
+      plaster: { base: 0xc4b494, light: 0xd6c8a8, dark: 0x8a7a5a, trim: 0x6b4a2f },
+      stone: { base: 0x8a8274, light: 0x9c9484, dark: 0x665e50, trim: 0x5a5348 },
+      timber: { base: 0x7d5a3a, light: 0x916c48, dark: 0x5c4128, trim: 0x4a3220 },
+    };
+    const wp = WALL[spec.wall] ?? WALL.plaster;
+    const door = doorTile(spec);
+
+    for (let tz = 0; tz < spec.h; tz++) {
+      for (let tx = 0; tx < spec.w; tx++) {
+        const onRing = tx === 0 || tx === spec.w - 1 || tz === 0 || tz === spec.h - 1;
+        if (!onRing) continue;
+        const wx = spec.tx + tx;
+        const wz = spec.tz + tz;
+        if (wx === door.tx && wz === door.tz) continue; // doorway drawn separately
+        const { x, y } = tileToWorld(wx, wz);
+        const bh = SiteManager.bhash(spec, wx, wz);
+
+        g.fillStyle(wp.base, 1);
+        g.fillRect(x, y, TILE, TILE);
+        if (spec.wall === "plaster") {
+          g.fillStyle(wp.trim, 1); // timber framing: studs + rail
+          g.fillRect(x + 12, y, 6, TILE);
+          g.fillRect(x + TILE - 18, y, 6, TILE);
+          g.fillRect(x, y + 12, TILE, 5);
+        } else if (spec.wall === "stone") {
+          g.fillStyle(wp.trim, 1); // mortar courses, staggered joints
+          g.fillRect(x, y + 20, TILE, 2);
+          g.fillRect(x, y + 42, TILE, 2);
+          g.fillRect(x + 20, y, 2, 20);
+          g.fillRect(x + 42, y + 22, 2, 20);
+          g.fillRect(x + 14, y + 44, 2, 20);
+          if ((bh & 7) === 0) {
+            g.fillStyle(wp.light, 1); // a lighter block
+            g.fillRect(x + 4, y + 24, 14, 14);
+          }
+        } else {
+          g.fillStyle(wp.dark, 1); // vertical planks
+          for (let i = 0; i < 5; i++) g.fillRect(x + 6 + i * 12, y, 3, TILE);
+          g.fillStyle(wp.trim, 1); // corner posts + rail
+          g.fillRect(x, y, 6, TILE);
+          g.fillRect(x + TILE - 6, y, 6, TILE);
+          g.fillRect(x, y + 30, TILE, 5);
+        }
+        SiteManager.blockLight(g, x, y, TILE, TILE, wp.light, wp.dark);
+      }
+    }
+
+    // North parapet: a dark cap band suggesting wall height toward camera.
+    g.fillStyle(wp.dark, 1);
+    g.fillRect(px, py - 10, pw, 10);
+    g.fillStyle(wp.trim, 1);
+    g.fillRect(px, py - 10, pw, 3);
+
+    // Windows on deterministic non-door ring tiles (amber for inn/shop).
+    const ring: { tx: number; tz: number }[] = [];
+    for (let tz = 0; tz < spec.h; tz++) {
+      for (let tx = 0; tx < spec.w; tx++) {
+        const onRing = tx === 0 || tx === spec.w - 1 || tz === 0 || tz === spec.h - 1;
+        const isCorner =
+          (tx === 0 || tx === spec.w - 1) && (tz === 0 || tz === spec.h - 1);
+        if (!onRing || isCorner) continue;
+        if (spec.tx + tx === door.tx && spec.tz + tz === door.tz) continue;
+        ring.push({ tx: spec.tx + tx, tz: spec.tz + tz });
+      }
+    }
+    if (ring.length > 0) {
+      const bh = hashString(spec.id) >>> 0;
+      const picks = ring.length > 2 ? [ring[bh % ring.length], ring[(bh >> 4) % ring.length]] : [ring[0]];
+      const glass = spec.kind === "inn" || spec.kind === "shop" ? 0xd9a44a : 0x2a3a4a;
+      for (const wnd of picks) {
+        const { x, y } = tileToWorld(wnd.tx, wnd.tz);
+        g.fillStyle(0x4a3220, 1); // frame
+        g.fillRect(x + 18, y + 18, 28, 26);
+        g.fillStyle(glass, 1); // pane
+        g.fillRect(x + 21, y + 21, 22, 20);
+        g.fillStyle(0x4a3220, 1); // mullions
+        g.fillRect(x + 31, y + 21, 3, 20);
+        g.fillRect(x + 21, y + 30, 22, 2);
+        g.fillStyle(0x9a948a, 1); // stone sill
+        g.fillRect(x + 16, y + 44, 32, 4);
+      }
+    }
+
+    this.drawDoorway(g, spec, door.tx, door.tz);
+  }
+
+  /** Door frame + open panel + threshold + light spill, oriented per side. */
+  private drawDoorway(
+    g: Phaser.GameObjects.Graphics,
+    spec: BuildingSpec,
+    tx: number,
+    tz: number,
+  ): void {
+    const { x, y } = tileToWorld(tx, tz);
+    const spill = spec.kind === "inn" || spec.kind === "shop" ? 0.5 : 0.3;
+    switch (spec.doorSide) {
+      case "s": {
+        g.fillStyle(0x4a3220, 1); // frame posts (protrude past the south edge)
+        g.fillRect(x + 10, y + TILE - 18, 9, 24);
+        g.fillRect(x + TILE - 19, y + TILE - 18, 9, 24);
+        g.fillStyle(0x241a12, 1); // dark opening
+        g.fillRect(x + 19, y + TILE - 14, TILE - 38, 14);
+        g.fillStyle(0x5e422a, 1); // open panel along the left jamb
+        g.fillRect(x + 12, y + TILE - 32, 6, 18);
+        g.fillStyle(0xd9b36c, 1); // knob
+        g.fillRect(x + 15, y + TILE - 26, 3, 3);
+        g.fillStyle(0x9a948a, 1); // threshold
+        g.fillRect(x + 14, y + TILE - 4, TILE - 28, 4);
+        g.fillStyle(0xd9a44a, spill); // light spill on the step
+        g.fillRect(x + 14, y + TILE + 2, TILE - 28, 5);
+        break;
+      }
+      case "n": {
+        g.fillStyle(0x4a3220, 1);
+        g.fillRect(x + 10, y - 6, 9, 24);
+        g.fillRect(x + TILE - 19, y - 6, 9, 24);
+        g.fillStyle(0x241a12, 1);
+        g.fillRect(x + 19, y, TILE - 38, 14);
+        g.fillStyle(0x5e422a, 1);
+        g.fillRect(x + TILE - 18, y + 14, 6, 18);
+        g.fillStyle(0xd9b36c, 1);
+        g.fillRect(x + TILE - 16, y + 20, 3, 3);
+        g.fillStyle(0x9a948a, 1);
+        g.fillRect(x + 14, y, TILE - 28, 4);
+        g.fillStyle(0xd9a44a, spill);
+        g.fillRect(x + 14, y - 7, TILE - 28, 5);
+        break;
+      }
+      case "w": {
+        g.fillStyle(0x4a3220, 1);
+        g.fillRect(x - 6, y + 10, 24, 9);
+        g.fillRect(x - 6, y + TILE - 19, 24, 9);
+        g.fillStyle(0x241a12, 1);
+        g.fillRect(x, y + 19, 14, TILE - 38);
+        g.fillStyle(0x5e422a, 1);
+        g.fillRect(x + 14, y + 12, 18, 6);
+        g.fillStyle(0xd9b36c, 1);
+        g.fillRect(x + 20, y + 15, 3, 3);
+        g.fillStyle(0x9a948a, 1);
+        g.fillRect(x, y + 14, 4, TILE - 28);
+        g.fillStyle(0xd9a44a, spill);
+        g.fillRect(x - 7, y + 14, 5, TILE - 28);
+        break;
+      }
+      case "e": {
+        g.fillStyle(0x4a3220, 1);
+        g.fillRect(x + TILE - 18, y + 10, 24, 9);
+        g.fillRect(x + TILE - 18, y + TILE - 19, 24, 9);
+        g.fillStyle(0x241a12, 1);
+        g.fillRect(x + TILE - 14, y + 19, 14, TILE - 38);
+        g.fillStyle(0x5e422a, 1);
+        g.fillRect(x + TILE - 32, y + TILE - 18, 18, 6);
+        g.fillStyle(0xd9b36c, 1);
+        g.fillRect(x + TILE - 26, y + TILE - 15, 3, 3);
+        g.fillStyle(0x9a948a, 1);
+        g.fillRect(x + TILE - 4, y + 14, 4, TILE - 28);
+        g.fillStyle(0xd9a44a, spill);
+        g.fillRect(x + TILE + 2, y + 14, 5, TILE - 28);
+        break;
+      }
+    }
+  }
+
+  /** Roof lid: eaves, style pattern, ridge, gable + attic window, chimney. */
+  private drawRoof(
+    g: Phaser.GameObjects.Graphics,
+    spec: BuildingSpec,
+    px: number,
+    py: number,
+    pw: number,
+    ph: number,
+  ): void {
+    const ROOF: Record<string, { base: number; light: number; dark: number }> = {
+      thatch: { base: 0xb8963f, light: 0xd0af58, dark: 0x8f732c },
+      tile: { base: 0x9a4a35, light: 0xb5604a, dark: 0x76342a },
+      shingle: { base: 0x7a5a3a, light: 0x8f6c48, dark: 0x5c422a },
+      slate: { base: 0x5a6a7a, light: 0x6d7f90, dark: 0x45525f },
+    };
+    const rp = ROOF[spec.roof] ?? ROOF.tile;
+    const ex = 6; // eave overhang
+    const rx = px - ex;
+    const ry = py - ex;
+    const rw = pw + ex * 2;
+    const rh = ph + ex * 2;
+
+    // Base slab + eave fascia (lit north edge, shadowed south edge).
+    g.fillStyle(rp.base, 1);
+    g.fillRect(rx, ry, rw, rh);
+    g.fillStyle(rp.light, 1);
+    g.fillRect(rx, ry, rw, 4);
+    g.fillStyle(rp.dark, 1);
+    g.fillRect(rx, ry + rh - 4, rw, 4);
+
+    // Style pattern across the slab.
+    if (spec.roof === "thatch") {
+      for (let y = ry + 8; y < ry + rh - 6; y += 9) {
+        g.fillStyle(rp.dark, 1);
+        g.fillRect(rx + 3, y, rw - 6, 2);
+        g.fillStyle(rp.light, 1);
+        for (let x = rx + 6; x < rx + rw - 10; x += 22) g.fillRect(x, y + 3, 12, 2);
+      }
+    } else if (spec.roof === "tile") {
+      let row = 0;
+      for (let y = ry + 6; y < ry + rh - 6; y += 10, row++) {
+        g.fillStyle(rp.dark, 1);
+        g.fillRect(rx, y + 7, rw, 3); // row seam
+        g.fillStyle(rp.light, 1);
+        for (let x = rx + (row % 2 === 0 ? 4 : 12); x < rx + rw - 8; x += 16) {
+          g.fillRect(x, y, 10, 6); // scalloped tile faces
+        }
+      }
+    } else if (spec.roof === "shingle") {
+      let row = 0;
+      for (let y = ry + 5; y < ry + rh - 5; y += 8, row++) {
+        g.fillStyle(rp.dark, 1);
+        for (let x = rx + (row % 2 === 0 ? 2 : 8); x < rx + rw - 6; x += 12) {
+          g.fillRect(x, y, 8, 5); // staggered shingle ends
+        }
+      }
+    } else {
+      // slate: crisp courses + occasional bright tile
+      let row = 0;
+      for (let y = ry + 5; y < ry + rh - 5; y += 9, row++) {
+        g.fillStyle(rp.dark, 1);
+        g.fillRect(rx, y + 6, rw, 2);
+        if ((row & 3) === 1) {
+          g.fillStyle(rp.light, 1);
+          g.fillRect(rx + 10 + ((row * 37) % (rw - 30)), y, 14, 5);
+        }
+      }
+    }
+
+    // Ridge line (horizontal when the building is wide, else vertical).
+    g.fillStyle(rp.dark, 1);
+    if (pw >= ph) {
+      g.fillRect(rx, py + ph / 2 - 3, rw, 6);
+      g.fillStyle(rp.light, 1);
+      g.fillRect(rx, py + ph / 2 - 3, rw, 2);
+    } else {
+      g.fillRect(px + pw / 2 - 3, ry, 6, rh);
+      g.fillStyle(rp.light, 1);
+      g.fillRect(px + pw / 2 - 3, ry, 2, rh);
+    }
+
+    // Gable rising off the north edge (the building's silhouette from the
+    // road) + a small attic window; chimney for hearth-equipped kinds.
+    const gableW = Math.min(rw - 24, pw * 0.62);
+    const gx = px + pw / 2 - gableW / 2;
+    const gableTop = ry - 24;
+    g.fillStyle(rp.base, 1);
+    g.fillTriangle(gx, ry + 2, gx + gableW, ry + 2, gx + gableW / 2, gableTop);
+    g.fillStyle(rp.dark, 1); // gable rake edges
+    g.fillRect(gx, ry - 2, gableW, 4);
+    g.fillStyle(rp.light, 1);
+    g.fillRect(gx + gableW / 2 - 2, gableTop, 4, 10); // ridge cap peak
+    const atticGlass = spec.kind === "inn" || spec.kind === "shop" ? 0xd9a44a : 0x2a3a4a;
+    g.fillStyle(0x4a3220, 1);
+    g.fillRect(gx + gableW / 2 - 7, gableTop + 12, 14, 12);
+    g.fillStyle(atticGlass, 1);
+    g.fillRect(gx + gableW / 2 - 5, gableTop + 14, 10, 8);
+
+    if (spec.kind === "house" || spec.kind === "inn" || spec.kind === "shop") {
+      const chx = px + pw * 0.76;
+      const chy = py + 6;
+      g.fillStyle(0x7a756a, 1); // stone chimney
+      g.fillRect(chx, chy, 16, 26);
+      g.fillStyle(0x5a5348, 1);
+      g.fillRect(chx, chy, 16, 5); // crown
+      g.fillStyle(0x241a12, 1);
+      g.fillRect(chx + 4, chy + 1, 8, 3); // flue
+      g.fillStyle(0x8a8274, 0.5); // a wisp of smoke
+      g.fillRect(chx + 6, chy - 8, 4, 4);
+      g.fillRect(chx + 9, chy - 14, 4, 4);
+    }
+  }
+
   /**
-   * NPC: a small cloaked figure with a proximity-faded name label and an
-   * invisible tap zone dispatching `obsidian-interact` (M3b's shop/quest
-   * dialogs subscribe on the React side).
+   * NPC: a proportional 32×32 pixel-art sprite (B3b — the same 1.5× bake
+   * pipeline as the hero and enemies, so townsfolk stand exactly as tall),
+   * with a proximity-faded name label and an invisible tap zone dispatching
+   * `obsidian-interact` (M3b's shop/quest dialogs subscribe on the React
+   * side).
    */
   private buildNpc(x: number, y: number, obj: SiteObject): void {
-    const isVendor = obj.kind === "vendor";
-    const cloak = isVendor ? 0x7a5a3a : 0x5a4a7a;
-    const g = this.scene.add.graphics();
-    // Cloak + head + hood accent.
-    g.fillStyle(cloak, 1);
-    g.fillRect(x - 10, y - 8, 20, 26);
-    g.fillStyle(0x3a2f22, 1);
-    g.fillRect(x - 9, y - 22, 18, 6);
-    g.fillStyle(0xd9b390, 1);
-    g.fillCircle(x, y - 14, 8);
-    this.track(this.lightify(g));
+    const kind: NpcKind = obj.kind === "vendor" ? "vendor" : "questGiver";
+    // generateTexture redraws on an existing key, so re-baking per site
+    // rebuild (save load / town switch) is safe.
+    bakeNpcTexture(this.scene, kind);
+    // Feet land on the old figure's ground line (y + 18): a 48px sprite at
+    // scale 1.5 centered at y - 6 spans y - 30 .. y + 18.
+    const sprite = this.scene.add
+      .image(x, y - 6, npcTextureKey(kind))
+      .setOrigin(0.5, 0.5)
+      .setScale(1.5)
+      .setDepth(6); // character band: above enemies (5), below hero (10)
+    this.track(this.lightify(sprite));
 
     // Name label (proximity-faded).
     const t = this.scene.add
-      .text(x, y - 34, obj.text ?? (isVendor ? "Vendor" : "Elder"), {
+      .text(x, y - 34, obj.text ?? (obj.kind === "vendor" ? "Vendor" : "Elder"), {
         fontFamily: "monospace",
         fontSize: "11px",
         color: "#e7d9c7",
@@ -819,10 +1551,11 @@ export class SiteManager {
     this.track(t);
     this.labels.push({ text: t, x, y: y - 30 });
 
-    // Quest-giver gets a bobbing gold "!" — the classic quest beacon.
+    // Quest-giver gets a bobbing gold "!" — the classic quest beacon. Placed
+    // clear of the 48px sprite (x ± 24) and its staff.
     if (obj.kind === "questGiver") {
       const bang = this.scene.add
-        .text(x + 16, y - 30, "!", {
+        .text(x + 26, y - 32, "!", {
           fontFamily: "monospace",
           fontSize: "18px",
           color: "#ffd166",

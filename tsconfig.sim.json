@@ -9,5 +9,5 @@
     "outDir": ".simout",
     "rootDir": "."
   },
-  "include": ["sim-terrain.ts", "sim-town.ts", "sim-b2.ts", "sim-diag.ts", "sim-road-diag.ts", "sim-townrect.ts"]
+  "include": ["sim-terrain.ts", "sim-town.ts", "sim-b2.ts", "sim-diag.ts", "sim-road-diag.ts", "sim-townrect.ts", "sim-b3.ts", "sim-b3-diag.ts"]
 }

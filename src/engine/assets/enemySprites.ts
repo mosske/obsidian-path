@@ -51,6 +51,8 @@ function buildEnemyParts(key: string, palette: { body: number; accent: number })
       return bruteParts(palette);
     case "cultist":
       return cultistParts(palette);
+    case "dummy":
+      return dummyParts(palette);
     default:
       // Unknown flavor: a neutral slate blob so something always renders.
       return [part(9, 10, 14, 16, palette.body), part(12, 13, 3, 3, palette.accent)];
@@ -215,4 +217,51 @@ function cultistParts(p: { body: number; accent: number }): PxPart[] {
     part(14, 9, 1, 2, 0xff6a3d), // eye ember
     part(17, 9, 1, 2, 0xff6a3d), // eye ember
   ];
+}
+
+/**
+ * Training dummy (B3b): wooden post + crossbar, straw head with a stitched
+ * face, a red target ring painted on the straw belly, and a frayed straw
+ * skirt planted in a dirt mound. The tutorial's practice target — high-
+ * contrast silhouette (the old default grey blob read as terrain clutter).
+ */
+function dummyParts(p: { body: number; accent: number }): PxPart[] {
+  const dark = shadeInt(p.body, -0.32);
+  const light = shadeInt(p.body, 0.16);
+  const wood = 0x6b4a2f;
+  const woodDark = shadeInt(wood, -0.35);
+  return [
+    part(9, 28, 15, 3, 0x5a4a32), // dirt mound the post is planted in
+    part(15, 6, 3, 23, wood), // central post
+    part(15, 6, 1, 23, woodDark), // post shade (top-left light convention)
+    part(9, 11, 15, 11, p.body), // straw torso bundle
+    part(9, 11, 15, 2, light), // shoulder highlight
+    // Painted target ring on the belly — reads "practice here" at a glance.
+    part(11, 15, 11, 7, 0xb8352e), // outer red ring
+    part(13, 16, 7, 5, 0xe8e2d0), // white middle ring
+    part(15, 17, 3, 3, 0xb8352e), // red bullseye
+    part(10, 22, 13, 2, dark), // straw tie band above the skirt
+    // Frayed straw skirt.
+    part(10, 24, 2, 5, dark),
+    part(14, 24, 2, 4, p.body),
+    part(18, 24, 2, 5, dark),
+    part(21, 24, 2, 4, light),
+    // Crossbar ("arms") tied across the chest.
+    part(7, 12, 19, 3, wood),
+    part(7, 12, 19, 1, woodDark), // crossbar shade
+    // Straw head with a stitched face + tufts.
+    part(12, 1, 2, 3, dark), // tuft
+    part(16, 0, 2, 4, dark), // tuft
+    part(19, 2, 2, 2, accentTuft(p.accent)),
+    part(11, 3, 10, 9, p.body),
+    part(11, 3, 10, 2, light), // crown highlight
+    part(13, 6, 2, 2, 0x1a1a1a), // stitched eye
+    part(17, 6, 2, 2, 0x1a1a1a), // stitched eye
+    part(13, 9, 6, 1, dark), // stitched mouth
+  ];
+}
+
+/** Tuft tint helper — the dummy's accent is dark straw; keep it warm. */
+function accentTuft(accent: number): number {
+  return shadeInt(accent, 0.1);
 }

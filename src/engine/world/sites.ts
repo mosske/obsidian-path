@@ -25,6 +25,15 @@ import { gladeReachableSet, packTile, unpackTileKey } from "./seedCheck";
 import type { Settlement, SettlementGate, SettlementKind } from "./settlements";
 import { hashString, mulberry32 } from "./settlements";
 import type { RoadRoute } from "./roads";
+import {
+  makeBuilding,
+  setDoor,
+  doorTile,
+  buildingAllTiles,
+  buildingSolidTiles,
+  type BuildingSpec,
+  type DoorSide,
+} from "./buildings";
 
 /** Inclusive tile-rectangle bounds. */
 export interface SiteRect {
@@ -49,7 +58,9 @@ export type SiteObjectKind =
   | "stable" // barn annex of an inn (solid; pens + horses surround it)
   | "gatepost" // decorative entrance marker for open hamlets (non-solid)
   | "orchard" // fruit tree of a settlement orchard (solid)
-  | "livestock"; // chicken / pig / sheep / cow / horse — decorative, non-solid
+  | "livestock" // chicken / pig / sheep / cow / horse — decorative, non-solid
+  // --- Buildings (Part B §2i B3b) ----------------------------------------------
+  | "shop"; // enterable shop building (footprint via `b`)
 
 export interface SiteObject {
   kind: SiteObjectKind;
@@ -60,6 +71,16 @@ export interface SiteObject {
   text?: string;
   /** Stable id for interaction targeting (e.g. "vendor", "quest:starter"). */
   id?: string;
+  /**
+   * Multi-tile building footprint (Part B §2i B3b): when present, the object
+   * is an ENTERABLE building — `b.tx/tz` is the footprint's top-left tile,
+   * the perimeter is solid wall, one ring tile is the door, and the interior
+   * is furnished + walkable. Solidity is derived from the spec (see
+   * `buildingSolidTiles`), so collision, routing, and the minimap all agree
+   * with what the renderer draws. Objects without `b` keep the legacy
+   * single-tile behavior.
+   */
+  b?: BuildingSpec;
 }
 
 /**
@@ -291,19 +312,25 @@ export function makeTownSite(
     ...fenceRing(cx, cz, r),
     // Central landmark.
     { kind: "well", tx: cx, tz: cz },
-    // Houses ringing the well.
-    { kind: "house", tx: cx - 4, tz: cz - 4 },
-    { kind: "house", tx: cx + 4, tz: cz - 4 },
-    { kind: "house", tx: cx - 4, tz: cz + 3 },
-    { kind: "house", tx: cx + 4, tz: cz + 3 },
-    { kind: "house", tx: cx, tz: cz - 5 },
     // NPCs: the vendor west of the well, the quest-giver east.
     { kind: "vendor", tx: cx - 2, tz: cz, id: "vendor", text: "Bram the peddler" },
     { kind: "questGiver", tx: cx + 2, tz: cz, id: "quest:starter", text: "Elder Rowan" },
   ];
-  // The home town is a town too: it hosts a tavern + stable annex (the
-  // southwest quadrant — clear of the houses and the south gate's walking
-  // line). Name is deterministic from the town name (same run, same tavern).
+  // Multi-tile enterable houses (B3b), ringing the well off the south gate's
+  // walking line (columns cx-1..cx+1). Layouts are hand-placed per tier and
+  // tile-verified by the sim harness (sim-b3.ts). The north row's doors face
+  // the plaza columns (e/w) — their south frontage is the row below's wall
+  // (sim-caught); the door resolver double-checks every placement.
+  objects.push(
+    makeHouse("house:town:0", cx - 6, cz - 6, "e"),
+    makeHouse("house:town:1", cx + 3, cz - 6, "w"),
+    makeHouse("house:town:2", cx - 6, cz - 2),
+    makeHouse("house:town:3", cx + 3, cz - 2),
+  );
+  // The home town is a town too: it hosts a tavern + stable annex in the
+  // southwest quadrant — the inn faces east onto the main street, the barn
+  // and horse pen sit east of it, clear of the gate corridor. Name is
+  // deterministic from the town name (same run, same tavern).
   addHomeTownInn(
     cx,
     cz,
@@ -313,6 +340,14 @@ export function makeTownSite(
   if (plan) {
     objects.push(...plan.objects);
   }
+  // Door resolver (B3b): the home town packs the tightest of all tiers — the
+  // resolver guarantees every door opens onto anchor-reachable ground.
+  resolveBuildingDoors(objects, { tx: cx, tz: cz + 6 }, {
+    tx0: cx - 7,
+    tz0: cz - 7,
+    tx1: cx + 7,
+    tz1: cz + 7,
+  });
   return {
     id: "town",
     kind: "town",
@@ -323,6 +358,27 @@ export function makeTownSite(
     objects,
     grounds: plan && plan.grounds.length > 0 ? plan.grounds : undefined,
   };
+}
+
+// --- Building objects (Part B §2i B3b) -------------------------------------------
+//
+// Each helper produces a SiteObject carrying a multi-tile BuildingSpec: the
+// anchor tile is the footprint's top-left, solidity is derived from the spec
+// (walls + partitions + solid furniture; the door stays open), and the
+// interior is furnished deterministically from the building id. Sizes follow
+// DEFAULT_FOOTPRINT (house/hut 4x4, shop 5x4, inn 6x5); the city inn and the
+// village inn pass explicit sizes for their tiers.
+
+function makeHouse(id: string, tx: number, tz: number, doorSide?: DoorSide): SiteObject {
+  return { kind: "house", tx, tz, b: makeBuilding({ id, kind: "house", tx, tz, doorSide }) };
+}
+
+function makeHut(id: string, tx: number, tz: number): SiteObject {
+  return { kind: "house", tx, tz, b: makeBuilding({ id, kind: "hut", tx, tz }) };
+}
+
+function makeShop(id: string, tx: number, tz: number, name: string): SiteObject {
+  return { kind: "shop", tx, tz, id, text: name, b: makeBuilding({ id, kind: "shop", tx, tz }) };
 }
 
 /**
@@ -609,10 +665,11 @@ function placeFarmPatch(
   }
 
   // Livestock: one animal per interior tile, capped for the object budget.
+  // Distinct tiles only (shuffle-and-take — sampling with replacement let two
+  // animals share a pen tile, which the sim's overlap check caught).
   const interior = tiles.filter((t) => !isBorder(t.tx, t.tz));
   const count = Math.min(interior.length, MAX_PEN_ANIMALS);
-  for (let i = 0; i < count; i++) {
-    const t = interior[Math.floor(rng() * interior.length)];
+  for (const t of seededShuffle(interior, rng).slice(0, count)) {
     plan.objects.push({
       kind: "livestock",
       tx: t.tx,
@@ -662,20 +719,22 @@ function placePen(
 /**
  * The inn + stable annex every settlement hosts (user design note: "pubs and
  * inns in towns and cities ... usually have stables attached to them"). The
- * inn building and the stable barn are solid; a one-tile pen gate (fence
- * ring with a single gap) keeps the horse in the yard. Layouts are hand-placed
- * per tier and verified tile-clear of the existing structures (the sim harness
- * asserts no object-on-object overlaps, and the road anchors treat these as
- * walls):
+ * inn is an ENTERABLE multi-tile building (B3b): wall ring solid, one door
+ * tile open, furnished interior (bar, tables, rent-room beds behind a
+ * partition in the big inns). The stable barn attaches to the inn's wall;
+ * the open hamlets keep a one-tile pen gate (fence ring with a single gap)
+ * beside it for the horse. Layouts are hand-placed per tier and tile-verified
+ * by the sim harness (sim-b3.ts asserts no overlaps, door reachability, and
+ * interior enclosure):
  *
- *  - **city** (walled, r=8): the annex fills the southeast quarter INSIDE the
- *    walls — inn + barn side by side, pen tucked south of them, gate facing
- *    the open plaza. The city's east house moved out of the way (cz-2).
- *  - **town** (open, r=6): southwest corner, off the south gate's walking
- *    line — inn + barn, pen south of them, gate facing west.
- *  - **village** (open, r=4): inn just north of the south-gate line, barn to
- *    its west, pen south of the barn — the gate faces east, clear of the
- *    road gate column (cx) so the road in never meets a pen fence.
+ *  - **city** (walled, r=8): the big 7x6 inn fills the southeast quarter
+ *    inside the walls, door facing the plaza; the barn attaches just north
+ *    of it. City horses live in the farm pastures outside the walls.
+ *  - **town** (open, r=6): the 6x5 inn in the southwest corner, off the south
+ *    gate's walking line; the barn attaches north of it.
+ *  - **village** (open, r=4): the 5x4 inn northwest, barn east of the huts,
+ *    pen south of the barn with its gate facing the sign — clear of the
+ *    road-gate column (cx) so the road in never meets a pen fence.
  */
 function addInnAndStable(
   s: Settlement,
@@ -688,59 +747,35 @@ function addInnAndStable(
   const innName = INN_NAMES[h % INN_NAMES.length];
   const innId = `inn:${s.id}`;
 
-  let innTx: number;
-  let innTz: number;
-  let barnTx: number;
-  let barnTz: number;
-  let penCx: number;
-  let penCz: number;
-  let gateDx: number;
-  let gateDz: number;
   if (s.kind === "city") {
-    innTx = cx + 4;
-    innTz = cz + 4;
-    barnTx = cx + 5; // east of the inn — attached, never on the pen gate
-    barnTz = cz + 4;
-    penCx = cx + 4;
-    penCz = cz + 6; // 3x3 pen south of the inn+barn row, inside the walls
-    gateDx = -1; // gate faces west, onto the open plaza
-    gateDz = 0;
+    const inn = makeBuilding({ id: innId, kind: "inn", tx: cx + 1, tz: cz + 1, w: 7, h: 6 });
+    objects.push({ kind: "inn", tx: inn.tx, tz: inn.tz, id: innId, text: innName, b: inn });
+    objects.push({ kind: "stable", tx: cx + 2, tz: cz }); // attaches to the inn's north wall
   } else if (s.kind === "town") {
-    innTx = cx - 4;
-    innTz = cz + 3;
-    barnTx = cx - 5; // west of the inn
-    barnTz = cz + 3;
-    penCx = cx - 4;
-    penCz = cz + 5; // 3x3 pen south of the inn+barn row
-    gateDx = -1; // gate faces west
-    gateDz = 0;
+    const inn = makeBuilding({ id: innId, kind: "inn", tx: cx - 6, tz: cz + 1 });
+    objects.push({ kind: "inn", tx: inn.tx, tz: inn.tz, id: innId, text: innName, b: inn });
+    objects.push({ kind: "stable", tx: cx - 4, tz: cz }); // attaches to the inn's north wall
   } else {
-    innTx = cx - 1;
-    innTz = cz + 1;
-    barnTx = cx - 2; // west of the inn
-    barnTz = cz + 1;
-    penCx = cx - 2;
-    penCz = cz + 3; // 3x3 pen south of the barn — clear of the road-gate column
-    gateDx = 1; // gate faces east
-    gateDz = 0;
+    const inn = makeBuilding({ id: innId, kind: "inn", tx: cx - 4, tz: cz - 4, w: 5, h: 4 });
+    objects.push({ kind: "inn", tx: inn.tx, tz: inn.tz, id: innId, text: innName, b: inn });
+    objects.push({ kind: "stable", tx: cx + 2, tz: cz });
+    placePen(cx + 3, cz + 2, -1, 0, objects); // gate faces west, onto the sign side
   }
-
-  objects.push({ kind: "inn", tx: innTx, tz: innTz, id: innId, text: innName });
-  objects.push({ kind: "stable", tx: barnTx, tz: barnTz });
-  placePen(penCx, penCz, gateDx, gateDz, objects);
 }
 
 /**
- * The home town's inn (Part B §2i B2): the starting hamlet is a town too, so
- * it hosts a tavern — but its 15x15 layout (houses ringing the well) leaves no
- * room for the generated towns' southwest annex, so the home town gets its own
- * verified spot: the open southwest quadrant, off the south gate's walking
- * line (columns cx-1..cx+1) and clear of the (cx-4, cz+3) house.
+ * The home town's inn (Part B §2i B2/B3b): the starting hamlet is a town too,
+ * so it hosts a tavern — an enterable 6x5 building in the southwest quadrant,
+ * its door facing EAST onto the main street (the south wall would face the
+ * perimeter fence). The stable barn attaches northeast of it, with the horse
+ * pen just south — all clear of the south gate's walking line (columns
+ * cx-1..cx+1) and of the four houses ringing the well.
  */
 function addHomeTownInn(cx: number, cz: number, name: string, objects: SiteObject[]): void {
-  objects.push({ kind: "inn", tx: cx - 3, tz: cz + 3, id: "inn:town", text: name });
-  objects.push({ kind: "stable", tx: cx - 2, tz: cz + 3 });
-  placePen(cx - 3, cz + 5, 1, 0, objects); // gate faces east, onto open ground
+  const inn = makeBuilding({ id: "inn:town", kind: "inn", tx: cx - 6, tz: cz + 2, doorSide: "e" });
+  objects.push({ kind: "inn", tx: inn.tx, tz: inn.tz, id: "inn:town", text: name, b: inn });
+  objects.push({ kind: "stable", tx: cx + 2, tz: cz + 3 });
+  placePen(cx + 3, cz + 5, -1, 0, objects); // gate faces west, onto the main street
 }
 
 /**
@@ -752,8 +787,20 @@ function addHomeTownInn(cx: number, cz: number, name: string, objects: SiteObjec
  */
 function addGateposts(s: Settlement, objects: SiteObject[]): void {
   if (s.kind === "city") return; // walled: fence gaps mark the gates
+  // Building footprints claim their tiles: a feature gate that lands on a
+  // footprint (the village inn's corner sat on the north gate tile) skips its
+  // marker — the entrance itself stays walkable either way.
+  const claimed = new Set<string>();
+  for (const o of objects) {
+    if (o.b) {
+      for (const key of buildingAllTiles(o.b)) claimed.add(key);
+    } else if (o.kind === "well" || o.kind === "stable") {
+      claimed.add(`${o.tx},${o.tz}`);
+    }
+  }
   for (const g of s.gates) {
     if (g.purpose === "road") continue; // the south road needs no marker
+    if (claimed.has(`${g.tx},${g.tz}`)) continue; // footprint owns the tile
     objects.push({ kind: "gatepost", tx: g.tx, tz: g.tz, text: gatePurposeLabel(g.purpose) });
   }
 }
@@ -763,6 +810,135 @@ function gatePurposeLabel(purpose: "forest" | "water" | "farm"): string {
   if (purpose === "forest") return "To the hunting woods";
   if (purpose === "water") return "To the fishing waters";
   return "To the fields";
+}
+
+// --- Door placement resolver (B3b) ------------------------------------------------
+//
+// Hand-placed footprints pack buildings close together, so a building's
+// default door (south, rng offset) can face a neighbor's wall, the perimeter
+// fence, or a courtyard the layout sealed off. After every object is placed,
+// walk the buildings once: BFS the walkable tiles from the site's south-gate
+// spawn anchor, then point each door at the first candidate (side, offset)
+// whose outside tile is open ground (no water/mountain) the anchor actually
+// reaches. The side the layout asked for is tried first, then s/e/w/n,
+// offsets center-out — deterministic, no rng (the sim asserts the result).
+
+/** Candidate door offsets along a side, center-out (deterministic). */
+function doorOffsetsFor(side: DoorSide, w: number, h: number): number[] {
+  const len = side === "n" || side === "s" ? w : h;
+  const mid = Math.floor(len / 2);
+  const offs: number[] = [];
+  for (let o = 1; o <= len - 2; o++) offs.push(o);
+  offs.sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid) || a - b);
+  return offs;
+}
+
+/**
+ * Resolve every building's door against the placed layout (see the block
+ * comment above). `anchor` is the site's spawn tile; `rect` bounds the BFS
+ * (rect ±10, the same window the verification sim uses).
+ */
+function resolveBuildingDoors(
+  objects: SiteObject[],
+  anchor: { tx: number; tz: number },
+  rect: SiteRect,
+): void {
+  const buildings = objects.filter(
+    (o): o is SiteObject & { b: BuildingSpec } => o.b !== undefined,
+  );
+  if (buildings.length === 0) return;
+
+  // Solid map while choosing doors: every building ring tile (door tiles
+  // included — they're walls until resolved) plus fences, wells, stables, and
+  // orchard trees. Mirrors buildSiteSoliditySet minus the doors; interior
+  // tiles stay out (they're sealed by the ring anyway).
+  const solid = new Set<string>();
+  for (const o of objects) {
+    if (o.b) {
+      const b = o.b;
+      for (let dz = 0; dz < b.h; dz++) {
+        for (let dx = 0; dx < b.w; dx++) solid.add(`${b.tx + dx},${b.tz + dz}`);
+      }
+    } else if (
+      o.kind === "fence" ||
+      o.kind === "well" ||
+      o.kind === "stable" ||
+      o.kind === "orchard"
+    ) {
+      solid.add(`${o.tx},${o.tz}`);
+    }
+  }
+
+  // BFS the anchor's walkable component.
+  const bounds = {
+    tx0: rect.tx0 - 10,
+    tz0: rect.tz0 - 10,
+    tx1: rect.tx1 + 10,
+    tz1: rect.tz1 + 10,
+  };
+  const reach = new Set<string>();
+  if (!solid.has(`${anchor.tx},${anchor.tz}`)) {
+    const queue: { tx: number; tz: number }[] = [anchor];
+    reach.add(`${anchor.tx},${anchor.tz}`);
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      for (const [dx, dz] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const) {
+        const nx = cur.tx + dx;
+        const nz = cur.tz + dz;
+        if (nx < bounds.tx0 || nx > bounds.tx1 || nz < bounds.tz0 || nz > bounds.tz1) continue;
+        const key = `${nx},${nz}`;
+        if (reach.has(key) || solid.has(key)) continue;
+        reach.add(key);
+        queue.push({ tx: nx, tz: nz });
+      }
+    }
+  }
+
+  const SIDES: DoorSide[] = ["s", "e", "w", "n"];
+  for (const o of buildings) {
+    const b = o.b;
+    // The layout's own preference first (makeHouse/makeBuilding doorSide),
+    // then every side; offsets center-out within each side.
+    const sides: DoorSide[] = [b.doorSide, ...SIDES.filter((sd) => sd !== b.doorSide)];
+    let placed = false;
+    for (const side of sides) {
+      for (const off of doorOffsetsFor(side, b.w, b.h)) {
+        let dtx = 0;
+        let dtz = 0;
+        if (side === "n") {
+          dtx = b.tx + off;
+          dtz = b.tz;
+        } else if (side === "s") {
+          dtx = b.tx + off;
+          dtz = b.tz + b.h - 1;
+        } else if (side === "w") {
+          dtx = b.tx;
+          dtz = b.tz + off;
+        } else {
+          dtx = b.tx + b.w - 1;
+          dtz = b.tz + off;
+        }
+        const odx = side === "w" ? -1 : side === "e" ? 1 : 0;
+        const odz = side === "n" ? -1 : side === "s" ? 1 : 0;
+        const ox = dtx + odx;
+        const oz = dtz + odz;
+        if (!reach.has(`${ox},${oz}`)) continue; // sealed pocket / wall / fence
+        const d = describeTile(ox, oz);
+        if (d.water !== "none" || d.biome === "mountain") continue;
+        setDoor(b, side, off); // re-dresses the interior around the new door
+        placed = true;
+        break;
+      }
+      if (placed) break;
+    }
+    // No connected candidate: the layout has a sealed courtyard bug — the sim
+    // fails loudly and the footprint gets fixed; leave the door as-is.
+  }
 }
 
 /** Peddler names for the city markets (flavor — the shop itself is global). */
@@ -791,21 +967,32 @@ export function makeSettlementSite(s: Settlement, plan?: FarmPlan): Site {
   const { tx: cx, tz: cz, radius: r } = s;
   const objects: SiteObject[] = [];
 
+  // Multi-tile enterable buildings (B3b). Every footprint is hand-placed per
+  // tier and tile-verified by the sim harness: footprints stay inside the rect,
+  // clear of the well, the vendor, the inn annex (addInnAndStable), and the
+  // south gate's walking line (columns cx-1..cx+1). Styles (walls, roof, door
+  // side offsets, interiors) vary per settlement id, so no two towns look the
+  // same while every layout stays verified.
   if (s.kind === "city") {
     objects.push(...fenceRing(cx, cz, r, s.gates));
     objects.push({ kind: "well", tx: cx, tz: cz });
-    // Houses ring the well; the gate corridor (columns cx-1..cx+1 south of the
-    // well) stays clear so the road in walks straight to the center. The
-    // southeast house sits high on the east wall (cz-2) to leave the inn +
-    // stable annex (addInnAndStable) room in the southeast quarter.
+    // Street grid (B3b): a north-south gate street (column cx) runs from the
+    // south gate to the well plaza, a north plaza band (z cz-3..cz-1) sits
+    // under the north row, and column cx+3 carries the east side down to the
+    // inn's west frontage. Every footprint leaves its door side on a connected
+    // street — the door resolver (below) picks the exact side/offset; the sim
+    // asserts no sealed pockets remain.
     objects.push(
-      { kind: "house", tx: cx - 5, tz: cz - 5 },
-      { kind: "house", tx: cx + 5, tz: cz - 5 },
-      { kind: "house", tx: cx - 5, tz: cz },
-      { kind: "house", tx: cx + 5, tz: cz },
-      { kind: "house", tx: cx - 5, tz: cz + 4 },
-      { kind: "house", tx: cx + 6, tz: cz - 2 },
-      { kind: "house", tx: cx, tz: cz - 6 },
+      makeHouse(`house:${s.id}:0`, cx - 7, cz - 7),
+      makeHouse(`house:${s.id}:1`, cx - 1, cz - 7),
+      // house:2's south frontage is house:4's north wall — face the cx+3 street.
+      makeHouse(`house:${s.id}:2`, cx + 4, cz - 7, "w"),
+      makeHouse(`house:${s.id}:3`, cx - 7, cz - 1),
+      // The south-east house faces WEST onto the cx+3 street (cz-3..cz — one
+      // tile north of the old cz-2 spot, which overlapped the inn's north row
+      // by four tiles; sim-caught).
+      makeHouse(`house:${s.id}:4`, cx + 4, cz - 3, "w"),
+      makeShop(`shop:${s.id}`, cx - 7, cz + 4, "General Store"),
     );
     // A peddler works the well-side of every city. The name is picked
     // deterministically from the settlement id (same seed, same peddler).
@@ -821,21 +1008,25 @@ export function makeSettlementSite(s: Settlement, plan?: FarmPlan): Site {
   } else if (s.kind === "town") {
     objects.push({ kind: "well", tx: cx, tz: cz });
     objects.push(
-      { kind: "house", tx: cx - 3, tz: cz - 3 },
-      { kind: "house", tx: cx + 3, tz: cz - 3 },
-      { kind: "house", tx: cx - 3, tz: cz + 2 },
-      { kind: "house", tx: cx + 3, tz: cz + 2 },
+      makeShop(`shop:${s.id}`, cx - 6, cz - 5, "General Store"),
+      makeHouse(`house:${s.id}:0`, cx - 1, cz - 5),
+      makeHouse(`house:${s.id}:1`, cx + 3, cz - 5),
+      makeHouse(`house:${s.id}:2`, cx + 3, cz + 1),
     );
   } else {
     objects.push(
-      { kind: "house", tx: cx - 2, tz: cz - 1 },
-      { kind: "house", tx: cx + 2, tz: cz - 1 },
+      makeHut(`hut:${s.id}:0`, cx + 1, cz - 4),
+      makeHut(`hut:${s.id}:1`, cx - 4, cz + 1),
     );
   }
 
-  // The name sign: two tiles inside the south edge, offset off the gate's
-  // walking line (the gate tile itself is (cx, cz + r)).
-  objects.push({ kind: "sign", tx: cx + 2, tz: cz + r - 2, text: s.name });
+  // The name sign: just inside the south edge, offset off the gate's walking
+  // line (the gate tile itself is (cx, cz + r)) and clear of every footprint.
+  // The city's sign sits at (cx-2, cz+7): the old (cx-4, cz+7) spot is the
+  // shop's footprint in the B3 street grid.
+  const signTx = s.kind === "city" ? cx - 2 : cx + 1;
+  const signTz = s.kind === "village" ? cz + r - 2 : cz + r - 1;
+  objects.push({ kind: "sign", tx: signTx, tz: signTz, text: s.name });
 
   // Settlement fabric (B2): the inn + stable annex in every tier, gateposts
   // marking the feature entrances of the open hamlets (cities rely on their
@@ -846,6 +1037,15 @@ export function makeSettlementSite(s: Settlement, plan?: FarmPlan): Site {
   if (plan) {
     objects.push(...plan.objects);
   }
+
+  // Door resolver (B3b): hand-placed footprints pack tight, so point every
+  // door at open, anchor-reachable ground (same anchor the sim asserts from).
+  resolveBuildingDoors(objects, { tx: cx, tz: cz + r - 1 }, {
+    tx0: cx - r,
+    tz0: cz - r,
+    tx1: cx + r,
+    tz1: cz + r,
+  });
 
   return {
     id: s.id,
@@ -892,6 +1092,13 @@ export function buildSiteSoliditySet(sites: Site[]): Set<string> {
   const solid = new Set<string>();
   for (const site of sites) {
     for (const obj of site.objects) {
+      // Multi-tile enterable buildings (B3b): solidity is DERIVED from the
+      // footprint — wall ring + partitions + solid furniture, door excluded —
+      // so routing, stepping, and combat all agree with the renderer.
+      if (obj.b) {
+        for (const key of buildingSolidTiles(obj.b)) solid.add(key);
+        continue;
+      }
       if (
         obj.kind === "fence" ||
         obj.kind === "house" ||

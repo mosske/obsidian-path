@@ -477,11 +477,24 @@ collision, turn-based combat, and save/load stay intact throughout.
     exist. Placement/routing params **LOCKED** at this reliability.
   - **Roadside inns**: DEFERRED to B3 (name table + design note exist; the
     planner lands with the interior mechanic so the inn is enterable).
-- **B3 · Art & interiors**: multi-tone 32×32 ramps, dithering, edge
-  transitions for terrain/props/NPCs/monsters; distinct house/shop/village
-  building graphics scaled to characters; enterable furnished interiors
-  (stone/timber walls, doorways, windows, roof cutaway on entry, floorboards,
-  rugs, beds, tables, bookshelves, shop counters).
+- **B3 · Art & interiors** — ✅ IMPLEMENTED (roadside-inn planner remains a
+  documented future item; the guardrailed scope was art + interiors):
+  - **B3a terrain multi-tone pass** (`terrain.ts`, `5ae7130`): per-biome tone
+    ramps + deterministic texture stamps replace flat fills, Bayer-ordered
+    dither bands transition between biomes, shore/waterline treatment, pass
+    trails stay clean of scree speckle.
+  - **B3b buildings & interiors** (`world/buildings.ts` + `sites.ts` +
+    `SiteManager.ts`): distinct footprints by kind/tier (house/hut/shop/inn —
+    stone/timber walls, doors, windows, chimneys, gables), enterable furnished
+    interiors (floorboards, rugs, beds, tables, shelves, shop counters, hearth
+    light), three-layer depth model (interior 0 < walls 1 < roof 11) with roof
+    cutaway when the hero stands inside. Solidity derives from the same spec
+    (`buildingSolidTiles`) so collision always matches the render.
+  - **B3b proportional characters** (`assets/npcSprites.ts`, `enemySprites.ts`):
+    NPC sprites baked through the shared 32×32/1.5× pipeline (`bakePartsTexture`
+    in `pixelArt.ts`) — vendor with travel pack + gold sash, grey-bearded elder
+    with staff — so townsfolk stand exactly as tall as the hero; straw training
+    dummy sprite (high-contrast bullseye silhouette) replaces the grey blob.
 
 ## 3. Core Mechanics (implemented)
 - **Step 1 — Player & input** (`entities/player.ts`): asset-free procedural sprite, 8-dir WASD+arrow movement via Phaser's active-keyboard API; orthographic camera follows the player each frame.
@@ -524,9 +537,10 @@ the-obsidian-path/
     ├── engine/           # Phaser scenes & core game modules
     │   ├── index.ts      # initGame(container) bootstrap — mounts Phaser into React DOM node
     │   ├── assets/       # 32×32 pixel-art sprite pipeline
-    │   │   ├── pixelArt.ts    # shared outlined-sprite helper (draw-on-grid + outline pass)
+    │   │   ├── pixelArt.ts    # shared outlined-sprite helper (draw-on-grid + outline pass + bakePartsTexture)
     │   │   ├── heroSprites.ts # appearance-driven hero bakes (poses, flip-facing)
-    │   │   ├── enemySprites.ts # 8 distinct enemy flavors
+    │   │   ├── enemySprites.ts # 9 distinct flavors (incl. straw training dummy, B3)
+    │   │   ├── npcSprites.ts  # NEW (B3): proportional NPC sprites — vendor + elder (32×32/1.5×)
     │   │   └── SpriteManager.ts # texture/frame registry + bake helpers
     │   ├── entities/     # turn-based entity controllers
     │   │   ├── player.ts  # step/attack/dodge action API, pixel-art hero, vitality
@@ -546,6 +560,7 @@ the-obsidian-path/
     │   │   ├── pathfind.ts   # NEW (M4/M6): 4-way A* + nearestWalkableTile (walkability probe seam)
     │   │   ├── settlements.ts # NEW (B2): tiered procedural placement — cities/towns/villages, feature gates, doorstep floods
     │   │   ├── roads.ts      # NEW (B2): hierarchical road network — stone MST backbone + dirt branches, heap-A* routing
+    │   │   ├── buildings.ts  # NEW (B3): pure building specs — footprints, furnished interiors, derived solidity
     │   │   ├── solidity.ts   # NEW (M6): pure collision truth — rivers/mountains/props/structures/roads → TileDescription + cached query
     │   │   ├── worldSeed.ts  # NEW (B1): world-seed registry — one seed string drives every noise field (pure, SSR-safe)
     │   │   └── seedCheck.ts  # NEW (B1): BFS playability gate + per-seed reachable-set cache (New Game resample loop)
@@ -593,6 +608,27 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **PART B3 — Ultima VII/Tibia art pass & enterable interiors (§2i)** —
+  shipped:
+  - **B3a terrain multi-tone pass** (`terrain.ts`): per-biome tone ramps,
+    deterministic texture stamps, Bayer-dither biome edge transitions, shore/
+    waterline treatment — terrain reads as painted landscape, not flat fills.
+  - **B3b enterable buildings** (`world/buildings.ts`): pure spec model —
+    distinct footprints by kind/tier (house/hut/shop/inn), deterministic
+    furnished interiors (floorboards, rugs, beds, tables, shelves, shop
+    counters, vestibule door-flank reservations), solidity derived from the
+    same spec so collision matches the render. `SiteManager` renders walls /
+    roof / interior / furniture as separate depth layers (0/1/11) and cuts the
+    roof away when the hero stands inside; hearths carry point lights; shops
+    finally render (the dispatch had no `shop` case).
+  - **B3b proportional characters**: shared `bakePartsTexture` baker
+    (`pixelArt.ts`); `assets/npcSprites.ts` catalogue — vendor (travel pack,
+    gold sash, hood feather) and elder (long grey beard, staff) — replacing the
+    old 20px graphics figures with 32×32/1.5× sprites exactly as tall as the
+    hero; straw training-dummy sprite with a painted bullseye replaces the
+    grey-blob default so the tutorial target reads unmistakably.
+  - Verified: typecheck 0 errors, `next build` green (`/` static prerender).
+    Placement/routing sim params stay LOCKED per guardrail (no new sim runs).
 - [x] **PART B2 — Settlements, roads & settlement fabric (§2i)** — shipped:
   - **Procedural settlements** (`world/settlements.ts`): 4–7 cities + 5 towns
     + 5 villages per world, BFS-validated placement (comfortable centers,

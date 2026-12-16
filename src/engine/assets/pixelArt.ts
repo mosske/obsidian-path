@@ -86,3 +86,19 @@ export function drawParts(
 export function part(x: number, y: number, w: number, h: number, c: number): PxPart {
   return { x, y, w, h, c };
 }
+
+/**
+ * Bake a part list into a nearest-neighbor 32×32 texture under `key`.
+ * Shared by the enemy catalogue and the NPC sprites. `generateTexture`
+ * redraws even when the key exists (verified in Phaser source), so re-baking
+ * on scene restart is safe.
+ */
+export function bakePartsTexture(scene: Phaser.Scene, key: string, parts: PxPart[]): void {
+  const g = scene.make.graphics({ x: 0, y: 0 }, false);
+  try {
+    drawParts(g, parts);
+    void g.generateTexture(key, 32, 32);
+  } finally {
+    g.destroy();
+  }
+}
