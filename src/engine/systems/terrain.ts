@@ -20,24 +20,6 @@ function hexToRgb(hex: string): number {
   return parseInt(hex.slice(1), 16);
 }
 
-/** Lighten (f>0) or darken (f<0) a hex color by a 0..1 factor; returns 0xRRGGBB. */
-function shade(hex: string, f: number): number {
-  const n = hexToRgb(hex);
-  let r = (n >> 16) & 255;
-  let g = (n >> 8) & 255;
-  let b = n & 255;
-  if (f >= 0) {
-    r += (255 - r) * f;
-    g += (255 - g) * f;
-    b += (255 - b) * f;
-  } else {
-    r *= 1 + f;
-    g *= 1 + f;
-    b *= 1 + f;
-  }
-  return (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b);
-}
-
 /**
  * Deterministic 2D integer hash -> [0, 1). Stable per (ix, iz), so a tile's
  * grain and props never flicker as the camera pans or the player backtracks.
@@ -96,6 +78,36 @@ function mixRgb(a: number, b: number, t: number): number {
   );
 }
 
+/** Numeric-channel shade: lighten (f>0) / darken (f<0) a packed 0xRRGGBB. */
+function shadeNum(c: number, f: number): number {
+  let r = (c >> 16) & 255;
+  let g = (c >> 8) & 255;
+  let b = c & 255;
+  if (f >= 0) {
+    r += (255 - r) * f;
+    g += (255 - g) * f;
+    b += (255 - b) * f;
+  } else {
+    r *= 1 + f;
+    g *= 1 + f;
+    b *= 1 + f;
+  }
+  return (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b);
+}
+
+/**
+ * Bayer 4×4 ordered-dither matrix (row-major). The retro checkerboard threshold
+ * grid: a cell paints when `BAYER4[r*4+c] / 16 < density`, which reads as a
+ * soft graded dissolve between two flat colors — the classic pixel-art way to
+ * blend biomes without muddying either one (Ultima VII / Tibia edge melts).
+ */
+const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/** Quantized depth ring (shore / mid / deep) — two water tiles in different rings dither at their border. */
+function waterRing(depth: number): number {
+  return depth < 0.45 ? 0 : depth < 0.75 ? 1 : 2;
+}
+
 /**
  * Depth-graded river/ocean fill (Part B §2i B1 depth rings): the shared
  * waterRingRgb gradient (bright shore shelf -> mid water -> near-black deeps)
@@ -130,15 +142,23 @@ export { TILE };
  *
  * Each visible tile is:
  *  1. filled with its biome's base color (the naturalistic palette from biomes.ts),
- *  2. given a few stable "grain" pixels so ground never reads as a flat fill,
- *  3. scattered with a deterministic prop (tree / cactus / rock / reed / wave /
+ *     rivers get the shared depth-ring gradient instead,
+ *  2. textured with stable multi-tone stamps (B3a pixel pass): grass tufts,
+ *     desert ripples, snow drifts, mountain scree, corn furrows — a per-biome
+ *     tone ramp (base / light / lighter / dark / darker) so ground never reads
+ *     as a flat fill,
+ *  3. edge-dithered (B3a): where a neighbouring tile's ground differs, an
+ *     ordered Bayer-4×4 dither band melts one biome into the other — land
+ *     boundaries, foaming waterlines, and water depth-ring seams all blend
+ *     instead of butting,
+ *  4. scattered with a deterministic prop (tree / cactus / rock / reed / wave /
  *     sparkle / pebble) when the tile's hashed roll lands under the biome's
  *     prop density.
  *
  * Everything is drawn with crisp integer-aligned fillRects (no circles, no
  * strokes) so the world reads as hard pixel art under the game's nearest-neighbor
- * filtering. Props are stable per tile — walking back and forth never reshuffles
- * the forest.
+ * filtering. Props and texture stamps are stable per tile — walking back and
+ * forth never reshuffles the forest.
  */
 export class TerrainSystem {
   /** Tile edge length in world pixels — the gameplay grid (shared constant). */
@@ -146,6 +166,17 @@ export class TerrainSystem {
 
   private readonly scene: Phaser.Scene;
   private readonly gfx: Phaser.GameObjects.Graphics;
+
+  /**
+   * Per-biome tone ramp cache (B3a): base / light / lighter / dark / darker
+   * packed colors derived once from the biome's color + detail, so every tile
+   * of a biome paints from the same 5-step ramp — the multi-tone pixel-art
+   * look without per-tile color math.
+   */
+  private readonly toneCache = new Map<
+    string,
+    { base: number; light: number; lighter: number; dark: number; darker: number }
+  >();
 
   /** The biome currently under the player (or null before the first paint). */
   public biomeKey: string | null = null;
@@ -301,18 +332,22 @@ export class TerrainSystem {
       this.drawRoad(g, desc.road, wx, wy, ix, iz, biome);
     }
 
-    // 4. Grain (land only): a handful of stable darker/lighter pixels so the
-    //    ground has texture without reading as noise. Subtle by design.
-    //    Road tiles keep their own surface texture instead.
-    if (!isWater && !(desc && desc.road)) {
-      const dark = shade(biome.color, -0.1);
-      const light = shade(biome.color, 0.09);
-      for (let k = 0; k < 4; k++) {
-        const px = wx + 3 + Math.floor(rand2(ix, iz, k) * (t - 8));
-        const py = wy + 3 + Math.floor(rand2(ix, iz, k + 16) * (t - 8));
-        g.fillStyle(k % 2 === 0 ? dark : light);
-        g.fillRect(px, py, 3, 3);
-      }
+    // 4. Multi-tone ground texture (B3a pixel pass): stable per-tile stamps
+    //    shaped per biome family (tufts / ripples / drifts / scree / corn
+    //    furrows), painted from the biome's tone ramp. Water keeps its depth
+    //    rings + wave crests; road tiles keep their own surface texture; pass
+    //    trails stay clean corridors.
+    if (!isWater && !(desc && desc.road) && !(desc && desc.pass)) {
+      this.drawGroundTexture(g, biome, wx, wy, ix, iz);
+    }
+
+    // 4b. Edge transitions (B3a): ordered-dither bands where a neighbouring
+    //    tile's ground differs — biome boundaries melt into each other,
+    //    waterlines foam, and water depth rings blend. Needs the solidity
+    //    query for neighbour truth (legacy fallback path skips them); roads
+    //    keep their painted shoulders and are exempt.
+    if (desc && this.tileDescribe && !desc.road) {
+      this.drawEdgeTransitions(g, wx, wy, ix, iz, desc, biome);
     }
 
     // 5. Prop, when this tile's hashed roll lands under the biome's density.
@@ -385,6 +420,264 @@ export class TerrainSystem {
     if (d(ix, iz + 1)?.road == null) g.fillRect(wx, wy + t - shoulder, t, shoulder);
     if (d(ix - 1, iz)?.road == null) g.fillRect(wx, wy, shoulder, t);
     if (d(ix + 1, iz)?.road == null) g.fillRect(wx + t - shoulder, wy, shoulder, t);
+  }
+
+  /**
+   * The biome's 5-step tone ramp (B3a), derived once from its palette:
+   * base = color, light/lighter = lifts, dark = detail color, darker = a
+   * deeper press of it. Cached per biome key for the scene's lifetime.
+   */
+  private toneSet(biome: BiomeDef): { base: number; light: number; lighter: number; dark: number; darker: number } {
+    let tones = this.toneCache.get(biome.key);
+    if (!tones) {
+      const base = hexToRgb(biome.color);
+      const dark = hexToRgb(biome.detail);
+      tones = {
+        base,
+        light: shadeNum(base, 0.1),
+        lighter: shadeNum(base, 0.2),
+        dark,
+        darker: shadeNum(dark, -0.18),
+      };
+      this.toneCache.set(biome.key, tones);
+    }
+    return tones;
+  }
+
+  /**
+   * Multi-tone ground texture (B3a): a few stable stamps per land tile,
+   * shaped per biome family so every ground reads as hand-painted terrain —
+   * grass tufts, wind ripples, snow drifts, mountain scree, plaza flagstones,
+   * corn furrows with crop clumps, pasture tufts with the odd wildflower.
+   * All stamps come from the tile's hash, so they never shimmer or reshuffle.
+   */
+  private drawGroundTexture(
+    g: Phaser.GameObjects.Graphics,
+    biome: BiomeDef,
+    wx: number,
+    wy: number,
+    ix: number,
+    iz: number,
+  ): void {
+    const t = this.tile;
+    const tones = this.toneSet(biome);
+
+    switch (biome.key) {
+      case "corn": {
+        // Furrow rows: vertical dark lines with crop clumps riding the rows.
+        g.fillStyle(tones.dark);
+        for (let rx = 6; rx < t - 4; rx += 11) g.fillRect(wx + rx, wy + 2, 2, t - 4);
+        g.fillStyle(tones.lighter);
+        for (let k = 0; k < 4; k++) {
+          const rx = 6 + Math.floor(rand2(ix, iz, 401 + k) * 5) * 11;
+          const ry = 6 + Math.floor(rand2(ix, iz, 411 + k) * (t - 14));
+          g.fillRect(wx + rx - 2, wy + ry, 6, 2);
+        }
+        return;
+      }
+      case "pasture": {
+        // Grass tufts + the occasional wildflower dot.
+        this.drawTufts(g, wx, wy, ix, iz, 421, tones);
+        if (rand2(ix, iz, 431) < 0.3) {
+          const fx = wx + 8 + Math.floor(rand2(ix, iz, 432) * (t - 16));
+          const fy = wy + 8 + Math.floor(rand2(ix, iz, 433) * (t - 16));
+          g.fillStyle(rand2(ix, iz, 434) < 0.5 ? 0xe8d982 : 0xd8d2c2);
+          g.fillRect(fx, fy, 2, 2);
+        }
+        return;
+      }
+      case "town": {
+        // Plaza flagstones: a couple of dark seams + light chips, subtle.
+        for (let k = 0; k < 2; k++) {
+          const sx = wx + 6 + Math.floor(rand2(ix, iz, 441 + k) * (t - 20));
+          const sy = wy + 6 + Math.floor(rand2(ix, iz, 451 + k) * (t - 20));
+          g.fillStyle(tones.darker);
+          if (rand2(ix, iz, 461 + k) < 0.5) g.fillRect(sx, sy, 14, 1);
+          else g.fillRect(sx, sy, 1, 12);
+        }
+        g.fillStyle(tones.light);
+        const cx = wx + 10 + Math.floor(rand2(ix, iz, 471) * (t - 20));
+        const cy = wy + 10 + Math.floor(rand2(ix, iz, 472) * (t - 20));
+        g.fillRect(cx, cy, 3, 2);
+        return;
+      }
+      default:
+        break;
+    }
+
+    // Family-shaped stamps for everything else.
+    const family =
+      biome.key === "desert" || biome.key === "beach"
+        ? "ripple"
+        : biome.key === "snow"
+          ? "drift"
+          : biome.key === "mountain"
+            ? "scree"
+            : biome.key === "marsh"
+              ? "tuft"
+              : "speckle";
+
+    if (family === "tuft") {
+      this.drawTufts(g, wx, wy, ix, iz, 481, tones);
+    } else if (family === "ripple") {
+      // Wind ripples / shore swales: paired offset dashes in the dark tones.
+      for (let k = 0; k < 2; k++) {
+        const px = wx + 6 + Math.floor(rand2(ix, iz, 491 + k) * (t - 20));
+        const py = wy + 8 + Math.floor(rand2(ix, iz, 501 + k) * (t - 16));
+        g.fillStyle(k === 0 ? tones.dark : tones.darker);
+        g.fillRect(px, py, 8 + Math.floor(rand2(ix, iz, 511 + k) * 5), 1);
+        g.fillRect(px + 3, py + 3, 6, 1);
+      }
+    } else if (family === "drift") {
+      // Snow drifts: near-white mounds with a cool shadow line underneath.
+      const shadow = shadeNum(tones.base, -0.08);
+      for (let k = 0; k < 2; k++) {
+        const px = wx + 6 + Math.floor(rand2(ix, iz, 521 + k) * (t - 22));
+        const py = wy + 8 + Math.floor(rand2(ix, iz, 531 + k) * (t - 18));
+        g.fillStyle(tones.lighter);
+        g.fillRect(px, py, 10, 2);
+        g.fillRect(px + 1, py + 2, 8, 1);
+        g.fillStyle(shadow);
+        g.fillRect(px + 1, py + 3, 8, 1);
+      }
+    } else if (family === "scree") {
+      // Boulder scree: clustered 2px chips, alternating dark/light.
+      for (let k = 0; k < 4; k++) {
+        const px = wx + 6 + Math.floor(rand2(ix, iz, 541 + k) * (t - 12));
+        const py = wy + 6 + Math.floor(rand2(ix, iz, 551 + k) * (t - 12));
+        g.fillStyle(k % 2 === 0 ? tones.dark : tones.light);
+        g.fillRect(px, py, 2 + Math.floor(rand2(ix, iz, 561 + k) * 2), 2);
+      }
+    } else {
+      // Speckle: plains + the Veil pockets — sparse two-tone chips. The Veil
+      // stays deliberately flat and ominous; the speckle is barely-there.
+      for (let k = 0; k < 3; k++) {
+        const px = wx + 4 + Math.floor(rand2(ix, iz, 571 + k) * (t - 10));
+        const py = wy + 4 + Math.floor(rand2(ix, iz, 581 + k) * (t - 10));
+        g.fillStyle(k % 2 === 0 ? tones.dark : tones.light);
+        g.fillRect(px, py, 2, 2);
+      }
+    }
+  }
+
+  /** Three stable grass tufts: 2px blades, one companion per first tuft. */
+  private drawTufts(
+    g: Phaser.GameObjects.Graphics,
+    wx: number,
+    wy: number,
+    ix: number,
+    iz: number,
+    salt: number,
+    tones: { dark: number; light: number },
+  ): void {
+    const t = this.tile;
+    for (let k = 0; k < 3; k++) {
+      const px = wx + 6 + Math.floor(rand2(ix, iz, salt + k) * (t - 14));
+      const py = wy + 6 + Math.floor(rand2(ix, iz, salt + 16 + k) * (t - 14));
+      const h = 3 + Math.floor(rand2(ix, iz, salt + 32 + k) * 3);
+      g.fillStyle(k === 1 ? tones.light : tones.dark);
+      g.fillRect(px, py, 2, h);
+      if (k === 0) g.fillRect(px + 3, py + 2, 2, Math.max(1, h - 2));
+    }
+  }
+
+  /**
+   * Ordered-dither transition band along one tile edge (B3a). Paints `color`
+   * in a Bayer-4×4 checkerboard that thins from the edge inward (2px cells,
+   * one density row per 2px), so two grounds meeting on this border dissolve
+   * into each other instead of butting. `side`: 0=N 1=E 2=S 3=W.
+   */
+  private ditherBand(
+    g: Phaser.GameObjects.Graphics,
+    wx: number,
+    wy: number,
+    side: number,
+    color: number,
+    densities: readonly number[],
+  ): void {
+    const t = this.tile;
+    g.fillStyle(color);
+    for (let r = 0; r < densities.length; r++) {
+      const threshold = densities[r];
+      for (let c = 0; c < t / 2; c++) {
+        if (BAYER4[(r & 3) * 4 + (c & 3)] / 16 >= threshold) continue;
+        let x: number;
+        let y: number;
+        if (side === 0) {
+          x = c * 2;
+          y = r * 2;
+        } else if (side === 2) {
+          x = c * 2;
+          y = t - (r + 1) * 2;
+        } else if (side === 3) {
+          x = r * 2;
+          y = c * 2;
+        } else {
+          x = t - (r + 1) * 2;
+          y = c * 2;
+        }
+        g.fillRect(wx + x, wy + y, 2, 2);
+      }
+    }
+  }
+
+  /**
+   * Edge transitions (B3a): for every neighbour whose ground differs, dither
+   * a band of the neighbour's color into this tile's edge —
+   *  - land ↔ land: the neighbour biome's base color melts in,
+   *  - water tile ↔ land: bright foam dithers over the water side,
+   *  - land tile ↔ water: a wet dark strip hugs the bank + water dither,
+   *  - water ↔ water across a depth ring: the neighbour's ring color blends.
+   */
+  private drawEdgeTransitions(
+    g: Phaser.GameObjects.Graphics,
+    wx: number,
+    wy: number,
+    ix: number,
+    iz: number,
+    desc: TileDescription,
+    biome: BiomeDef,
+  ): void {
+    const d = this.tileDescribe;
+    if (!d) return;
+    const t = this.tile;
+    const tones = this.toneSet(biome);
+    const myWater = desc.water !== "none";
+    // N, E, S, W neighbour offsets.
+    const dxs = [0, 1, 0, -1];
+    const dzs = [-1, 0, 1, 0];
+
+    for (let s = 0; s < 4; s++) {
+      const nb = d(ix + dxs[s], iz + dzs[s]);
+      if (!nb || nb.road) continue;
+      const nbWater = nb.water !== "none";
+      if (nb.biome === biome.key && nbWater === myWater) continue;
+
+      if (!myWater && !nbWater) {
+        // Land ↔ land: the neighbour's base color dithers into ours.
+        const nbBiome = getBiome(nb.biome);
+        if (!nbBiome) continue;
+        this.ditherBand(g, wx, wy, s, hexToRgb(nbBiome.color), [0.5, 0.3, 0.15]);
+      } else if (myWater && !nbWater) {
+        // Waterline: bright foam dithers over this (water) tile's edge.
+        const foam = mixRgb(waterRingRgb(desc.depth), 0xffffff, 0.55);
+        this.ditherBand(g, wx, wy, s, foam, [0.55, 0.35, 0.18]);
+      } else if (myWater && nbWater) {
+        // Depth-ring seam: blend toward the neighbour's ring color.
+        if (waterRing(desc.depth) !== waterRing(nb.depth)) {
+          this.ditherBand(g, wx, wy, s, waterRingRgb(nb.depth), [0.45, 0.25]);
+        }
+      } else {
+        // Land ↔ water (we're land): a wet dark strip hugs our bank, then the
+        // water's color dithers just inside it — the shore reads damp.
+        g.fillStyle(tones.darker);
+        if (s === 0) g.fillRect(wx, wy, t, 2);
+        else if (s === 2) g.fillRect(wx, wy + t - 2, t, 2);
+        else if (s === 3) g.fillRect(wx, wy, 2, t);
+        else g.fillRect(wx + t - 2, wy, 2, t);
+        this.ditherBand(g, wx, wy, s, waterRingRgb(nb.depth), [0.3, 0.15]);
+      }
+    }
   }
 
   /** Dispatch a tile's prop to its pixel-art drawer. */
