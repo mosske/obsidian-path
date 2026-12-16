@@ -19,14 +19,16 @@
  */
 
 import { describeTile, type TileDescription } from "./solidity";
-import { setWorldSeed, newWorldSeed, DEFAULT_WORLD_SEED } from "./worldSeed";
+import { setWorldSeed, getWorldSeed, newWorldSeed, DEFAULT_WORLD_SEED } from "./worldSeed";
 
-/** Chebyshev ring (tiles from the glade) where settlements may be placed. */
-const TOWN_RING_MIN = 24;
-const TOWN_RING_MAX = 64;
+/** Chebyshev ring (tiles from the glade) where settlements may be placed.
+ * Exported: sites.ts pickTownTile scans the same ring deterministically. */
+export const TOWN_RING_MIN = 24;
+export const TOWN_RING_MAX = 64;
 
-/** Biomes that read as buildable land (mirrors sites.ts TOWN_LAND_BIOMES). */
-const COMFORTABLE = new Set(["plains", "forest", "beach", "desert"]);
+/** Biomes that read as buildable land (mirrors sites.ts TOWN_LAND_BIOMES).
+ * Exported for settlement placement (B2), which draws from the same pool. */
+export const COMFORTABLE = new Set(["plains", "forest", "beach", "desert"]);
 
 /**
  * Playability bars (calibrated on the B1 tuning harness: a healthy seed
@@ -44,21 +46,45 @@ export interface SeedPlayability {
   playable: boolean;
   /** Tiles reachable from the glade edge on foot. */
   reached: number;
-  /** Comfortable-land tiles in the town ring that the BFS reached. */
+  /** Comfortable-land tiles in the town ring whose whole 15x15 site rect is
+   *  clean ground (the standard pickTownTile / settlement placement hold to). */
   candidates: number;
 }
 
-/** Tile packing for the BFS visit set (collision-free within ±4096 tiles). */
-function packTile(tx: number, tz: number): number {
+/** Tile packing for the BFS visit set (collision-free within ±4096 tiles).
+ * Exported for placement code (sites.ts) that queries the reachable set. */
+export function packTile(tx: number, tz: number): number {
   return (tx + 4096) * 8192 + (tz + 4096);
 }
 
+/** Inverse of packTile — decode a BFS visit-set key back to tile indices. */
+export function unpackTileKey(k: number): { tx: number; tz: number } {
+  return { tx: Math.floor(k / 8192) - 4096, tz: (k % 8192) - 4096 };
+}
+
+/** One seed's BFS result: the reachable set + its memoized describer. */
+interface SeedBfsEntry {
+  /** Packed tile keys reachable from the glade edge on foot. */
+  seen: Set<number>;
+  /** Memoized natural-world describer (BFS probes + ring survey share it). */
+  describe: (tx: number, tz: number) => TileDescription;
+}
+
+/** Per-seed BFS cache (New Game rolls a seed, then settlements reuse it). */
+const bfsCache = new Map<string, SeedBfsEntry>();
+/** Keep only the last few worlds' sets — a session never needs more. */
+const BFS_CACHE_LIMIT = 4;
+
 /**
- * Check whether `seed` produces a playable world. Side effect: leaves the
- * world re-keyed to `seed` (the resample loop wants exactly that).
+ * Build (and cache) the glade BFS for the ACTIVE world seed. The BFS seeds a
+ * ring of natural tiles just outside the 19x19 glade and floods walkable
+ * ground only (the world's own solidity — deep water, mountains without
+ * passes, and blocking props all count as walls).
  */
-export function checkWorldPlayability(seed: string): SeedPlayability {
-  setWorldSeed(seed);
+function getOrBuildBfs(): SeedBfsEntry {
+  const seed = getWorldSeed();
+  const cached = bfsCache.get(seed);
+  if (cached) return cached;
 
   // Memoized descriptions: the BFS neighbor probes and the ring survey both
   // ask about the same tiles, and describeTile is the expensive part.
@@ -115,14 +141,60 @@ export function checkWorldPlayability(seed: string): SeedPlayability {
     }
   }
 
-  // Town-ring survey: comfortable buildable land the BFS actually reached.
+  const entry: SeedBfsEntry = { seen, describe };
+  bfsCache.set(seed, entry);
+  // Evict the oldest entry beyond the cap (Map iterates in insertion order).
+  while (bfsCache.size > BFS_CACHE_LIMIT) {
+    const oldest = bfsCache.keys().next().value;
+    if (oldest === undefined) break;
+    bfsCache.delete(oldest);
+  }
+  return entry;
+}
+
+/**
+ * The tiles reachable from the tutorial glade on foot under the ACTIVE world
+ * seed (cached per seed — the playability check warms it, settlement
+ * placement (B2) reads it). Packed keys; decode with unpackTileKey.
+ */
+export function gladeReachableSet(): Set<number> {
+  return getOrBuildBfs().seen;
+}
+
+/**
+ * Check whether `seed` produces a playable world. Side effect: leaves the
+ * world re-keyed to `seed` (the resample loop wants exactly that).
+ */
+export function checkWorldPlayability(seed: string): SeedPlayability {
+  setWorldSeed(seed);
+  const { seen, describe } = getOrBuildBfs();
+
+  // Town-ring survey: comfortable buildable land the BFS actually reached
+  // AND whose whole 15x15 site rect is clean ground (no water / mountain —
+  // the visual standard the home town AND every generated settlement hold
+  // to, B2). Counting plain comfortable tiles let through worlds whose ring
+  // was all coastline: thousands of "buildable" centers, not one of them
+  // wide enough to host a town rect — and New Game would stamp the town
+  // inside the tutorial glade on the unvalidated fallback tile. The rect
+  // scan early-outs on the first dirty tile and shares the BFS's describe
+  // memo, so the survey stays in the same tens-of-milliseconds class.
+  const R = 7; // makeTownSite / pickTownTile's half-extent.
+  const rectClean = (cx: number, cz: number): boolean => {
+    for (let dz = -R; dz <= R; dz++) {
+      for (let dx = -R; dx <= R; dx++) {
+        const d = describe(cx + dx, cz + dz);
+        if (d.water !== "none" || d.biome === "mountain") return false;
+      }
+    }
+    return true;
+  };
   let candidates = 0;
   for (const k of seen) {
-    const tx = Math.floor(k / 8192) - 4096;
-    const tz = (k % 8192) - 4096;
+    const { tx, tz } = unpackTileKey(k);
     const dist = Math.max(Math.abs(tx), Math.abs(tz));
     if (dist < TOWN_RING_MIN || dist > TOWN_RING_MAX) continue;
-    if (COMFORTABLE.has(describe(tx, tz).biome)) candidates++;
+    if (!COMFORTABLE.has(describe(tx, tz).biome)) continue;
+    if (rectClean(tx, tz)) candidates++;
   }
 
   return {

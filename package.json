@@ -8,7 +8,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "sim": "tsc -p tsconfig.sim.json && node .simout/sim-b2.js && node .simout/sim-road-diag.js"
   },
   "dependencies": {
     "lucide-react": "^0.469.0",

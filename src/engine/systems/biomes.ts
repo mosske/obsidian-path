@@ -60,6 +60,12 @@ export const BIOMES: Record<string, BiomeDef> = {
   marsh: { key: "marsh", name: "Marsh", color: "#5a6d45", detail: "#49593a", prop: "reeds", propDensity: 0.26 },
   // --- Built ground (only reached via a site override, never from noise) ----
   town: { key: "town", name: "Town", color: "#8a8578", detail: "#7a756a", prop: "none", propDensity: 0 },
+  // --- Farmland (Part B §2i B2: only reached via a settlement's farm ring —
+  // cornfields and pastures are stamped onto the ring just outside each town
+  // and city, never solved from noise). Prop-free: crops/livestock are site
+  // objects, not scattered props, and roads paint right over the rows.
+  corn: { key: "corn", name: "Cornfield", color: "#c2a03e", detail: "#a8872e", prop: "none", propDensity: 0 },
+  pasture: { key: "pasture", name: "Pasture", color: "#6f9a4e", detail: "#5d8740", prop: "none", propDensity: 0 },
   // --- Veil-corrupted pockets (rare, unnatural) ----------------------------
   obsidian: { key: "obsidian", name: "Obsidian Wastes", color: "#16161b", detail: "#241f33", prop: "none", propDensity: 0, veil: true },
   ember: { key: "ember", name: "Ember Hollow", color: "#2e1713", detail: "#47201a", prop: "none", propDensity: 0, veil: true },

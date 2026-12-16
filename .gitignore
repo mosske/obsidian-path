@@ -29,3 +29,6 @@ next-env.d.ts
 
 # Device-test screenshots (not part of the app)
 attachments/
+
+# sim harness compiled output (world-gen validation; source: sim-*.ts + tsconfig.sim.json)
+/.simout/

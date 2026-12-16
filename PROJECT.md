@@ -437,9 +437,46 @@ collision, turn-based combat, and save/load stay intact throughout.
   - Runtime-verified: seed determinism (same seed → identical tiles; 1182/
     1600 tiles differ across seeds), ring monotonicity, playability rolls
     (~160ms/seed, first-attempt success on test seeds).
-- **B2 · Settlements & roads**: 2–4 major cities per biome + towns/villages,
-  connected by a hierarchical road network (wide stone main roads city↔city,
-  narrower dirt paths branching to towns/villages) — rendered + walkable.
+- [x] **B2 · Settlements & roads** (implemented — `world/settlements.ts` +
+  `world/roads.ts`, both pure/seed-derived):
+  - **Placement** (`settlements.ts`): 4–7 cities + 5 towns + 5 villages per
+    world, greedily placed on the glade-BFS reachable set (per-seed cache in
+    `seedCheck.ts`) — centers must be comfortable land (`plains/forest/beach/
+    desert`), rect-scans only reject stamp-hostile tiles (water/mountains;
+    props + Veil specks pave into built ground), and a **doorstep flood**
+    guarantees every settlement's south gate opens onto substantial connected
+    land (no sealed city pockets, no island settlements). Multi-gate cities
+    per the user injection: `deriveFeatureGates` adds forest/water/farm
+    entrances from what each settlement borders; walled cities cut fence gaps
+    at every gate, open hamlets get gateposts.
+  - **Roads** (`roads.ts`): hierarchical network — a stone MST backbone links
+    every city, dirt branches spur to each town/village. Heap-backed A*
+    (300k-node budget) routes settlement→settlement on the PRE-road world;
+    anchors are **approach tiles** (first walkable ring OUTSIDE the rect —
+    the old gate-tile anchor could trap A* inside a walled pocket, the root
+    cause of the early route drops). Routes drop only on genuine
+    impassability; paint is post-routing (roads never alter walkability).
+  - **Settlement fabric** (`sites.ts`): every tier hosts an **inn + stable
+    annex** (inn name deterministic per settlement — "The Gilded Tankard"
+    etc.; fenced horse pen with a gate that never shares the barn tile),
+    farm rings (`generateFarmPlans`, keyed "town" + per-settlement id) stamp
+    **cornfields / orchards / pastures** just outside the walls — ground
+    rides on `Site.grounds` through the SAME `siteBiome` seam as site biome,
+    so terrain, minimap, and collision all agree tile-by-tile and roads paint
+    OVER fields. Orchard trees + pen fences are solid; livestock (chicken/
+    pig/sheep/cow/horse) are decorative.
+  - **Rendering** (`SiteManager.ts`): inn (two-storey timber + mossy-slate
+    roof + amber windows + hanging sign + proximity name label), stable barn
+    (planks, braced double door, hayloft), gatepost pair with destination
+    label ("To the hunting woods"…), multi-tone orchard trees, and five
+    livestock sprites; `biomeAtTile` gained an **O(1) grounds map** (rebuilt
+    with every site list) so farm ground flows through the one override seam.
+  - **Sim-verified** (`sim-b2.ts` + `sim-road-diag.ts` import the REAL engine
+    modules): 10/10 trials + 60/60 stress trials clean — 160/160 + ~900/900
+    routes routed, 0 drops, 0 dirty town rects, all tap-to-move corridors
+    exist. Placement/routing params **LOCKED** at this reliability.
+  - **Roadside inns**: DEFERRED to B3 (name table + design note exist; the
+    planner lands with the interior mechanic so the inn is enterable).
 - **B3 · Art & interiors**: multi-tone 32×32 ramps, dithering, edge
   transitions for terrain/props/NPCs/monsters; distinct house/shop/village
   building graphics scaled to characters; enterable furnished interiors
@@ -504,12 +541,14 @@ the-obsidian-path/
     │   │   └── game.ts   # GameScene: camera snap-follow, turn plumbing, site wiring, save/load/exit listeners
     │   ├── world/        # NEW (M3a): structured locations stamped on the procedural world
     │   │   ├── grid.ts       # TILE constant (dependency-free; terrain.ts re-exports it)
-    │   │   ├── sites.ts      # pure Site/SiteObject data: tutorial glade + random town, pickTownTile
-    │   │   ├── SiteManager.ts # props/labels/dummies/portal light, safe-zone + biome queries, NPC taps
+    │   │   ├── sites.ts      # pure Site/SiteObject data: tutorial glade + town + settlement fabric (inns/stables/farms/gateposts, B2)
+    │   │   ├── SiteManager.ts # props/labels/dummies/portal light, safe-zone + biome queries (incl. O(1) farm-ground map), NPC taps
     │   │   ├── pathfind.ts   # NEW (M4/M6): 4-way A* + nearestWalkableTile (walkability probe seam)
-    │   │   ├── solidity.ts   # NEW (M6): pure collision truth — rivers/mountains/props/structures → TileDescription + cached query
+    │   │   ├── settlements.ts # NEW (B2): tiered procedural placement — cities/towns/villages, feature gates, doorstep floods
+    │   │   ├── roads.ts      # NEW (B2): hierarchical road network — stone MST backbone + dirt branches, heap-A* routing
+    │   │   ├── solidity.ts   # NEW (M6): pure collision truth — rivers/mountains/props/structures/roads → TileDescription + cached query
     │   │   ├── worldSeed.ts  # NEW (B1): world-seed registry — one seed string drives every noise field (pure, SSR-safe)
-    │   │   └── seedCheck.ts  # NEW (B1): BFS playability gate — New Game rolls fresh random seeds until a connected continent + town-ring land passes
+    │   │   └── seedCheck.ts  # NEW (B1): BFS playability gate + per-seed reachable-set cache (New Game resample loop)
     │   ├── items/
     │   │   ├── item.ts   # ItemDef templates + ItemLight + ConsumableEffect (heal/buff)
     │   │   └── shop.ts   # NEW (M3b): pure vendor stock + buyItem (gold check → spend → add, refund-safe)
@@ -554,6 +593,26 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **PART B2 — Settlements, roads & settlement fabric (§2i)** — shipped:
+  - **Procedural settlements** (`world/settlements.ts`): 4–7 cities + 5 towns
+    + 5 villages per world, BFS-validated placement (comfortable centers,
+    stamp-hostile rect scans, doorstep floods — no sealed pockets or island
+    towns), multi-gate cities (forest/water/farm feature gates derived from
+    borders; fence gaps + gateposts per the user injection).
+  - **Hierarchical roads** (`world/roads.ts`): stone MST backbone city↔city +
+    dirt branches to towns/villages, heap-backed A* on the pre-road world,
+    approach-tile anchors (the gate-tile anchor's sealed-pocket trap was the
+    root cause of the early route drops). 10/10 + 60/60 sim trials clean —
+    ~1,000/1,000 routes routed, params LOCKED.
+  - **Settlement fabric** (`sites.ts` + `SiteManager.ts`): inn + stable annex
+    in every settlement (deterministic tavern names, gated horse pens), farm
+    rings of cornfields/orchards/pastures riding the same `siteBiome` seam as
+    site biome (roads paint over fields), five new rendered object kinds
+    (inn, stable barn, gateposts, orchard trees, 5 livestock sprites) + an
+    O(1) grounds map in `biomeAtTile`. Roadside inns deferred to B3.
+  - Verified: typecheck 0 errors, `next build` green (`/` static prerender),
+    sim harnesses (`sim-b2` + `sim-road-diag`, real-engine imports) all
+    checks passed.
 - [x] **PART B1 — Coherent terrain + per-run world seeds (§2i)** — shipped:
   - **Candidate-B noise frequencies** (harness-validated: 149.6% → 60.0%
     transition rate, 87 coherent plains components, ~30 mountain ranges) —

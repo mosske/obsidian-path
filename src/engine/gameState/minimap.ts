@@ -15,7 +15,11 @@
  */
 
 import { getBiome, waterRingRgb, WATER_FORD } from "../systems/biomes";
-import type { TileDescription } from "../world/solidity";
+import {
+  ROAD_DIRT_COLOR,
+  ROAD_STONE_COLOR,
+  type TileDescription,
+} from "../world/solidity";
 
 /** A wayfinding marker: tile offset from the player + display label. */
 export interface MinimapMarker {
@@ -90,15 +94,23 @@ const MOUNTAIN_COLOR = "#6f6b60";
 /**
  * The minimap cell color for one tile description — graded for a ~4px cell:
  * water shades through the shared depth-ring gradient (bright shore shelf ->
- * near-black deeps = impassable), fords brighten (wadeable), mountain passes
- * read as a warm trail, and blocking props / structures darken their tile so
- * obstacles pop out of the palette.
+ * near-black deeps = impassable), fords brighten (wadeable), road surfaces
+ * (B2) read through the shared solidity palette — stone mains grey, dirt
+ * branches brown — mountain passes read as a warm trail, and blocking props /
+ * structures darken their tile so obstacles pop out of the palette.
  */
 export function minimapTileColor(d: TileDescription): string {
   let rgb: number;
   if (d.water !== "none") {
     rgb = waterRingRgb(d.depth);
     if (d.water === "ford") rgb = mixRgb(rgb, FORD_TINT, 0.45);
+  } else if (d.road === "stone") {
+    // Roads outrank passes/mountains/biome: a stone main crossing a saddle
+    // still reads as the road it is. Water stays first — a ford crossing is
+    // honestly a ford.
+    rgb = hexToRgb(ROAD_STONE_COLOR);
+  } else if (d.road === "dirt") {
+    rgb = hexToRgb(ROAD_DIRT_COLOR);
   } else if (d.pass) {
     rgb = hexToRgb(PASS_COLOR);
   } else if (d.biome === "mountain") {

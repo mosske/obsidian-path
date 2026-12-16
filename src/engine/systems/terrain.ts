@@ -7,7 +7,13 @@ import {
   type BiomeDef,
   type PropKind,
 } from "./biomes";
-import { SOLID_PROPS, type TileDescription } from "../world/solidity";
+import {
+  ROAD_DIRT_COLOR,
+  ROAD_STONE_COLOR,
+  SOLID_PROPS,
+  type RoadKind,
+  type TileDescription,
+} from "../world/solidity";
 
 /** Convert a "#rrggbb" hex string to a Phaser 0xRRGGBB color number. */
 function hexToRgb(hex: string): number {
@@ -57,6 +63,22 @@ const FORD_TINT = hexToRgb(WATER_FORD);
 /** Walkable saddle trail through impassable peaks (mountain pass corridors). */
 const PASS_PATH = 0xb3a276;
 const PASS_PATH_LIGHT = 0xc9b98a;
+
+/**
+ * Road surfaces (Part B §2i B2): wide cobblestone mains between cities,
+ * narrower packed-dirt branches to towns and villages. Base colors come from
+ * the shared palette in solidity.ts (renderer + minimap, one truth); the
+ * light/dark shades below are local texture variants. Roads are pure paint —
+ * solidity clears blocking props on road tiles but never opens new ground, so
+ * the painted surface is always exactly the walkable ground.
+ */
+const ROAD_STONE = hexToRgb(ROAD_STONE_COLOR);
+const ROAD_STONE_LIGHT = 0xa59e8e;
+const ROAD_STONE_DARK = 0x716c60;
+const ROAD_SEAM = 0x57534a;
+const ROAD_DIRT = hexToRgb(ROAD_DIRT_COLOR);
+const ROAD_DIRT_LIGHT = 0xb28a5e;
+const ROAD_DIRT_DARK = 0x7c5b3b;
 
 /** Channel-wise lerp between two packed colors; t=0 -> a, t=1 -> b. */
 function mixRgb(a: number, b: number, t: number): number {
@@ -271,9 +293,18 @@ export class TerrainSystem {
       }
     }
 
+    // 3b. Road surface (Part B §2i B2): stone mains / dirt branches repaint the
+    // tile. Roads never alter walkability — solidity already cleared blocking
+    // props on road tiles — so the painted surface is exactly the walkable
+    // ground. Grain is skipped below so road texture never fights biome grain.
+    if (desc && desc.road) {
+      this.drawRoad(g, desc.road, wx, wy, ix, iz, biome);
+    }
+
     // 4. Grain (land only): a handful of stable darker/lighter pixels so the
     //    ground has texture without reading as noise. Subtle by design.
-    if (!isWater) {
+    //    Road tiles keep their own surface texture instead.
+    if (!isWater && !(desc && desc.road)) {
       const dark = shade(biome.color, -0.1);
       const light = shade(biome.color, 0.09);
       for (let k = 0; k < 4; k++) {
@@ -298,6 +329,62 @@ export class TerrainSystem {
         : roll < biome.propDensity;
       if (show) this.drawProp(g, biome.prop, wx, wy, ix, iz);
     }
+  }
+
+  /**
+   * Paint one road tile (Part B §2i B2). Stone mains read as full-tile
+   * cobblestone (grey base, stable quadrant mottling, dark seam cross); dirt
+   * branches carve biome-colored shoulders on every edge without a road
+   * neighbor, so a branch visibly narrows against the wide stone road. All
+   * mottling is stable per tile — roads never shimmer as the camera pans.
+   */
+  private drawRoad(
+    g: Phaser.GameObjects.Graphics,
+    kind: RoadKind,
+    wx: number,
+    wy: number,
+    ix: number,
+    iz: number,
+    biome: BiomeDef,
+  ): void {
+    const t = this.tile;
+    if (kind === "stone") {
+      // Cobblestone: grey base, stable per-quadrant light/dark cobbles, then
+      // the dark seam cross on top so the stones read as set in mortar.
+      g.fillStyle(ROAD_STONE);
+      g.fillRect(wx, wy, t, t);
+      for (let k = 0; k < 4; k++) {
+        const r = rand2(ix, iz, 301 + k);
+        if (r >= 0.52) continue;
+        g.fillStyle(r < 0.3 ? ROAD_STONE_DARK : ROAD_STONE_LIGHT);
+        g.fillRect(wx + (k & 1) * 32 + 4, wy + (k >> 1) * 32 + 4, 24, 24);
+      }
+      g.fillStyle(ROAD_SEAM);
+      g.fillRect(wx + 31, wy, 2, t);
+      g.fillRect(wx, wy + 31, t, 2);
+      return;
+    }
+
+    // Packed dirt: warm brown base with stable trodden mottling...
+    g.fillStyle(ROAD_DIRT);
+    g.fillRect(wx, wy, t, t);
+    for (let k = 0; k < 5; k++) {
+      const px = wx + 2 + Math.floor(rand2(ix, iz, 321 + k) * (t - 12));
+      const py = wy + 2 + Math.floor(rand2(ix, iz, 331 + k) * (t - 8));
+      g.fillStyle(rand2(ix, iz, 341 + k) < 0.5 ? ROAD_DIRT_DARK : ROAD_DIRT_LIGHT);
+      g.fillRect(px, py, 8, 4);
+    }
+    // ...then shoulders on open edges (no road neighbor on that side), so the
+    // branch reads narrower than the stone main. Flush edges keep the trail
+    // continuous through corners and junctions.
+    const d = this.tileDescribe;
+    if (!d) return;
+    const shoulder = 7;
+    g.fillStyle(hexToRgb(biome.color));
+    if (d(ix, iz - 1)?.road == null) g.fillRect(wx, wy, t, shoulder);
+    if (d(ix, iz + 1)?.road == null) g.fillRect(wx, wy + t - shoulder, t, shoulder);
+    if (d(ix - 1, iz)?.road == null) g.fillRect(wx, wy, shoulder, t);
+    if (d(ix + 1, iz)?.road == null) g.fillRect(wx + t - shoulder, wy, shoulder, t);
   }
 
   /** Dispatch a tile's prop to its pixel-art drawer. */

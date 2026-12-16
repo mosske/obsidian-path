@@ -39,10 +39,12 @@ import { Boss, BossDef } from "../entities/boss";
 import { STARTING_GEAR, ITEMS } from "../items/item";
 import type { ItemDef, ProjectileFlavor } from "../items/item";
 import { SiteManager } from "../world/SiteManager";
-import { generateSites, worldToTile } from "../world/sites";
+import { generateSites, generateFarmPlans, makeSettlementSite, worldToTile } from "../world/sites";
+import { generateSettlements, type Settlement } from "../world/settlements";
+import { buildRoadNetwork } from "../world/roads";
 import { findPath, nearestWalkableTile, type Tile } from "../world/pathfind";
 import { createSolidityQuery, type SolidityQuery } from "../world/solidity";
-import { getTownState } from "../gameState/townState";
+import { getTownState, type TownSnapshot } from "../gameState/townState";
 import { getQuestSystem } from "../gameState/quests";
 import { isWorldInputEnabled } from "../gameState/uiInput";
 import { getMinimapStore, minimapTileColor, type MinimapMarker } from "../gameState/minimap";
@@ -344,14 +346,26 @@ export class GameScene extends Phaser.Scene {
     };
     this.combat.onDespawn = (enemy) => this.detachEnemyLights(enemy);
 
-    // Sites (overhaul M3): the tutorial glade + this run's starting town.
+    // Sites (overhaul M3): the tutorial glade + this run's starting town, plus
+    // (Part B §2i B2) this world's settlements — derived deterministically from
+    // the active world seed (locked at the top of create()) + the home town's
+    // tile, so saves never carry them: they re-derive exactly on every restore.
     // Built after combat exists (the practice dummies spawn through it) and
     // BEFORE the first encounter spawn, so the safe-zone predicate already
-    // suppresses packs on the glade and in town.
+    // suppresses packs on the glade, in town, and in every settlement.
     const gm = getInstance();
     this.gameManager = gm;
     const town = getTownState().ensureTown();
-    const siteManager = new SiteManager(this, generateSites(town, town.name), {
+    const settlements = generateSettlements({ tx: town.tx, tz: town.tz });
+    // Farm plans ride alongside the sites: the home town's ring is keyed
+    // "town" (it is not re-placed by generateSettlements — townState owns
+    // it), every generated settlement's ring is keyed by its id.
+    const farmPlans = generateFarmPlans(settlements, { tx: town.tx, tz: town.tz });
+    const sites = [
+      ...generateSites(town, town.name, farmPlans.get("town")),
+      ...settlements.map((s) => makeSettlementSite(s, farmPlans.get(s.id))),
+    ];
+    const siteManager = new SiteManager(this, sites, {
       combat: this.combat,
       pointLights: this.pointLights,
       lighting: this.lighting,
@@ -372,10 +386,12 @@ export class GameScene extends Phaser.Scene {
     // house walls, wells). Everything that needs to know "can I stand here"
     // reads this: A* tap-to-move, blocked steps, enemy movement, light
     // occlusion, spawn placement, and the minimap.
-    this.solidity = createSolidityQuery({
-      siteBiome: (tx, tz) => this.siteManager?.biomeAtTile(tx, tz) ?? null,
-      siteSolid: (tx, tz) => this.siteManager?.isSolidTile(tx, tz) ?? false,
-    });
+    // Part B §2i B2: the road network routes FIRST on the PRE-road world
+    // (structures only — roads never alter walkability, so routing on the raw
+    // world is exactly right), then the scene's query is re-keyed WITH the
+    // painted road surfaces. The swap is paint-only: movement, occlusion, and
+    // steps see the same world they did before the roads existed.
+    this.wireRoadNetwork(settlements, { tx: town.tx, tz: town.tz });
     // The combat system refuses to spawn packs on blockers and steps its foes
     // around them (same seam the safe-zone + biome overrides use).
     this.combat.setSolidityCheck((x, y) => this.solidity.isSolidAtWorld(x, y));
@@ -1538,6 +1554,56 @@ export class GameScene extends Phaser.Scene {
     this.tweens.add({ targets: t, y: this.player.y - 48, alpha: 0, duration: 600, onComplete: () => t.destroy() });
   }
 
+  // --- Part B §2i B2: settlements + road network -------------------------------
+
+  /**
+   * Route the road network for the given settlements against the CURRENT site
+   * structure map (PRE-road walkability — roads never alter walkability, so
+   * routing on the raw world is exactly right), then re-key the scene's
+   * solidity query WITH the painted road surfaces. The swap is paint-only:
+   * every dynamic reader (terrain, occlusion, steps, combat, minimap) picks
+   * the new query up through its live `this.solidity` closure.
+   */
+  private wireRoadNetwork(
+    settlements: Settlement[],
+    town: { tx: number; tz: number },
+  ): void {
+    const siteEnv = {
+      siteBiome: (tx: number, tz: number) => this.siteManager?.biomeAtTile(tx, tz) ?? null,
+      siteSolid: (tx: number, tz: number) => this.siteManager?.isSolidTile(tx, tz) ?? false,
+    };
+    // Routing query: structures only, NO road info — roads are painted after
+    // routing and must never influence the routing that created them.
+    const routingQuery = createSolidityQuery(siteEnv);
+    const network = buildRoadNetwork(
+      settlements,
+      town,
+      (tx, tz) => routingQuery.isWalkable(tx, tz),
+    );
+    // Final query: the same world WITH the road surfaces wired in.
+    this.solidity = createSolidityQuery({ ...siteEnv, roadAt: network.roadAt });
+    // Terrain repaints from the new truth (the road surfaces are new pixels).
+    this.terrain?.invalidate();
+  }
+
+  /**
+   * Re-derive the whole site list (tutorial + town + this world's settlements)
+   * and the road network for a town under the CURRENT world seed, rebuild the
+   * site manager on it, and re-key the solidity query. Settlements never ride
+   * in the save payload — they re-derive from seed + town tile, so a restore
+   * always rebuilds the exact world it was saved in.
+   */
+  private async rebuildWorldForTown(town: TownSnapshot): Promise<void> {
+    const settlements = generateSettlements({ tx: town.tx, tz: town.tz });
+    const farmPlans = generateFarmPlans(settlements, { tx: town.tx, tz: town.tz });
+    const sites = [
+      ...generateSites(town, town.name, farmPlans.get("town")),
+      ...settlements.map((s) => makeSettlementSite(s, farmPlans.get(s.id))),
+    ];
+    await this.siteManager?.rebuild(sites);
+    this.wireRoadNetwork(settlements, { tx: town.tx, tz: town.tz });
+  }
+
   /**
    * Portal travel (overhaul M3): the tutorial gate carries the hero to their
    * starting town. A violet flash covers the cut; the camera snap-follows the
@@ -1790,32 +1856,32 @@ export class GameScene extends Phaser.Scene {
     } else {
       getQuestSystem().applyPayload(d.quest);
     }
-    // Site state (overhaul M3): a save carries its town. Restore it, and
-    // rebuild the world's sites only when it differs from the current town
-    // (legacy saves without a site simply keep the world they land in).
+    // Site state (overhaul M3 + Part B §2i B2): a save carries its town.
+    // Restore it, and rebuild the WHOLE world (sites + settlements + roads)
+    // whenever the town changed OR the seed changed — settlements and roads
+    // re-derive from seed + town tile, so a save from another world must
+    // never inherit this world's settlements or road network.
+    let townChanged = false;
     if (d.site && Number.isFinite(d.site.tx) && Number.isFinite(d.site.tz)) {
       const savedName = typeof d.site.name === "string" && d.site.name ? d.site.name : "Town";
       const cur = getTownState().snapshot();
-      if (!cur || cur.tx !== d.site.tx || cur.tz !== d.site.tz || cur.name !== savedName) {
+      townChanged = !cur || cur.tx !== d.site.tx || cur.tz !== d.site.tz || cur.name !== savedName;
+      if (townChanged) {
         getTownState().setTown({ tx: d.site.tx, tz: d.site.tz }, savedName);
-        const town = getTownState().ensureTown();
-        await this.siteManager?.rebuild(generateSites(town, town.name));
-        // The structure map changed with the new town — drop the memoized
-        // solidity answers so the next query describes the restored world,
-        // and force the terrain + minimap to repaint from the new truth
-        // (the player may be standing still; nothing else would trigger it).
-        this.solidity?.clearCache();
-        this.terrain?.invalidate();
       }
     } else if (seedChanged) {
       // Part B (§2i B1): the world seed changed but the save carries no town
       // (pre-M3 save) — the current town belongs to the OLD world and may not
       // even exist under the restored one. Re-roll a town under the new seed.
       getTownState().resetTown();
+      townChanged = true;
+    }
+    if (townChanged || seedChanged) {
+      // rebuildWorldForTown re-keys the solidity query (fresh cache) and
+      // forces the terrain + minimap to repaint from the new truth — the
+      // player may be standing still, so nothing else would trigger it.
       const town = getTownState().ensureTown();
-      await this.siteManager?.rebuild(generateSites(town, town.name));
-      this.solidity?.clearCache();
-      this.terrain?.invalidate();
+      await this.rebuildWorldForTown(town);
     }
     // Player: position, vitality, alive.
     this.player.moveTo(d.x ?? 0, d.y ?? 0);

@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "module": "commonjs",
+    "target": "es2020",
+    "moduleResolution": "node",
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "strict": false,
+    "outDir": ".simout",
+    "rootDir": "."
+  },
+  "include": ["sim-terrain.ts", "sim-town.ts", "sim-b2.ts", "sim-diag.ts", "sim-road-diag.ts", "sim-townrect.ts"]
+}

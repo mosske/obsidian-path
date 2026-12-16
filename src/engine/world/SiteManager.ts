@@ -93,10 +93,20 @@ export class SiteManager {
 
   /**
    * Pure site-solidity map (Milestone 6): tile keys of the structures that
-   * block movement (fences, house walls, wells). Rebuilt with every site list
-   * and read by the scene's solidity query through `isSolidTile`.
+   * block movement (fences, house walls, wells, inns, stables, orchard trees).
+   * Rebuilt with every site list and read by the scene's solidity query
+   * through `isSolidTile`.
    */
   private solidTiles: Set<string> = new Set();
+
+  /**
+   * O(1) farm-ring ground map (Part B §2i B2): `"tx,tz"` -> forced ground
+   * biome key ("corn" / "pasture") for the settlement farmland stamped just
+   * OUTSIDE the site rects. Rebuilt with every site list; read by
+   * `biomeAtTile` so terrain, the minimap, and the solidity query all agree
+   * tile-by-tile (roads paint over fields through the same seam).
+   */
+  private groundTiles: Map<string, string> = new Map();
 
   /** Portal object data (first portal found; M3 has exactly one). */
   private portal: { tx: number; tz: number; x: number; y: number } | null = null;
@@ -128,8 +138,11 @@ export class SiteManager {
 
   /**
    * Ground-biome override for a tile index: the forced biome of whichever
-   * site contains it, or null when the tile is pure wilderness (terrain falls
-   * back to the noise biome). Wired into TerrainSystem.tileBiomeOverride.
+   * site contains it, else the farm-ring ground stamp (cornfield / pasture
+   * just outside a settlement's walls), or null when the tile is pure
+   * wilderness (terrain falls back to the noise biome). Wired into the
+   * solidity query's `siteBiome` hook — terrain, minimap, and collision all
+   * read this one seam, so fields render and block consistently.
    */
   public biomeAtTile(ix: number, iz: number): string | null {
     for (const s of this.sites) {
@@ -137,7 +150,9 @@ export class SiteManager {
         return s.biome;
       }
     }
-    return null;
+    // Farm rings sit outside every rect, so the map lookup never shadows a
+    // site biome — O(1) via the rebuilt string-keyed map.
+    return this.groundTiles.get(`${ix},${iz}`) ?? null;
   }
 
   /** Site-aware biome for a world position (null = wilderness noise). */
@@ -164,29 +179,43 @@ export class SiteManager {
 
   /**
    * Respawn anchor for a death inside a site: the tutorial glade re-seats the
-   * hero at its center; the town re-seats them just inside the south gate.
-   * Null for wilderness deaths (the scene falls back to its legacy scatter).
+   * hero at its center; any other site re-seats them just inside ITS OWN south
+   * gate (Part B §2i B2 — dying in a far city re-seats you at that city's
+   * gate, not back at the home town). Null for wilderness deaths (the scene
+   * falls back to its legacy scatter).
    */
   public respawnAnchor(x: number, y: number): { x: number; y: number } | null {
     for (const s of this.sites) {
       if (!inRect(s.rect, x, y)) continue;
       if (s.kind === "tutorial") return tileToWorld(0, 0);
-      return this.townSpawnAnchor();
+      return this.siteGateAnchor(s);
     }
     return null;
   }
 
   /**
-   * Spawn point just inside the town's south gate — the portal's arrival
-   * point (and the town's respawn anchor). Null when no town site exists.
+   * Spawn point just inside a site's south gate — the gate gap for walled
+   * sites, the open south edge for hamlets and villages.
+   */
+  private siteGateAnchor(s: Site): { x: number; y: number } {
+    const cx = Math.round((s.rect.tx0 + s.rect.tx1) / 2);
+    return tileToWorld(cx, s.rect.tz1 - 1);
+  }
+
+  /**
+   * Spawn point just inside the HOME town's south gate — the portal's arrival
+   * point and the minimap's town marker. Settlements are kind "town" too, so
+   * the home town is preferred by id ("town"), with the first town-kind site
+   * as the fallback. Null when no town site exists.
    */
   public townSpawnAnchor(): { x: number; y: number } | null {
+    let fallback: Site | null = null;
     for (const s of this.sites) {
       if (s.kind !== "town") continue;
-      const cx = Math.round((s.rect.tx0 + s.rect.tx1) / 2);
-      return tileToWorld(cx, s.rect.tz1 - 1);
+      if (s.id === "town") return this.siteGateAnchor(s);
+      if (!fallback) fallback = s;
     }
-    return null;
+    return fallback ? this.siteGateAnchor(fallback) : null;
   }
 
   /** True when the given object is one of the NPC interact zones. */
@@ -213,9 +242,18 @@ export class SiteManager {
   public async build(): Promise<void> {
     this._ready = false;
     // Rebuild the structure-solidity map with the current site list (M6):
-    // fences, house walls, and wells block movement; the portal and NPC
+    // fences, house walls, wells, and the settlement fabric's solid buildings
+    // (inns, stable barns, orchard trees) block movement; the portal and NPC
     // zones stay walkable so travel + interactions keep working.
     this.solidTiles = buildSiteSoliditySet(this.sites);
+    // Rebuild the O(1) farm-ring ground map (B2): cornfields / pastures just
+    // outside the settlement rects, read by biomeAtTile.
+    this.groundTiles.clear();
+    for (const site of this.sites) {
+      for (const g of site.grounds ?? []) {
+        this.groundTiles.set(`${g.tx},${g.tz}`, g.ground);
+      }
+    }
     const dummySpots: { x: number; y: number }[] = [];
 
     for (const site of this.sites) {
@@ -239,6 +277,22 @@ export class SiteManager {
             break;
           case "fence":
             this.buildFence(x, y);
+            break;
+          // --- Settlement fabric (Part B §2i B2) -------------------------------
+          case "inn":
+            this.buildInn(x, y, obj);
+            break;
+          case "stable":
+            this.buildStable(x, y);
+            break;
+          case "gatepost":
+            this.buildGatepost(x, y, obj);
+            break;
+          case "orchard":
+            this.buildOrchard(x, y);
+            break;
+          case "livestock":
+            this.buildLivestock(x, y, obj);
             break;
           case "vendor":
           case "questGiver":
@@ -280,6 +334,7 @@ export class SiteManager {
     this.labels.length = 0;
     this.interactives.length = 0;
     this.questBangs.length = 0;
+    this.groundTiles.clear();
     this.portal = null;
     this._portalArmed = true;
     this.opts.pointLights.detach(PORTAL_LIGHT_KEY);
@@ -471,6 +526,263 @@ export class SiteManager {
     g.fillStyle(0x7d5a3a, 1);
     g.fillRect(x, y + 16, TILE, 6);
     g.fillRect(x, y + 34, TILE, 6);
+    this.track(this.lightify(g));
+  }
+
+  // --- Settlement fabric builders (Part B §2i B2) ------------------------------
+  //
+  // The B2 world note: "farms next to and around the towns and cities ...
+  // pubs and inns in towns and cities with bar and dining halls ... stables
+  // attached." Interiors (bar, dining hall, rooms for rent) arrive with B3 —
+  // these are the exteriors that make each settlement legible from the road.
+
+  /**
+   * The settlement tavern: two storeys of plaster + timber with a steep
+   * mossy-slate roof (deliberately distinct from the plain houses), amber
+   * windows (the tavern's warm-light identity), a big plank door with light
+   * spilling underneath, and a hanging sign bracket. Name label fades in up
+   * close — every tavern is named ("The Gilded Tankard", ...).
+   */
+  private buildInn(x: number, y: number, obj: SiteObject): void {
+    const g = this.scene.add.graphics();
+    // Ground floor: stone base + plaster, timber framing.
+    g.fillStyle(0x8a8274, 1);
+    g.fillRect(x - 46, y + 10, 92, 30); // stone base course
+    g.fillStyle(0xb8a888, 1);
+    g.fillRect(x - 46, y - 22, 92, 34); // ground-floor plaster
+    g.fillStyle(0x6b4a2f, 1);
+    g.fillRect(x - 46, y - 22, 7, 72); // corner posts
+    g.fillRect(x + 39, y - 22, 7, 72);
+    g.fillRect(x - 8, y - 22, 7, 34); // center post
+    g.fillRect(x - 46, y + 6, 92, 6); // ground-floor beam
+    // Upper storey, slightly jettied (overhangs the ground floor).
+    g.fillStyle(0xc4b494, 1);
+    g.fillRect(x - 50, y - 52, 100, 32);
+    g.fillStyle(0x6b4a2f, 1);
+    g.fillRect(x - 50, y - 52, 7, 32);
+    g.fillRect(x - 12, y - 52, 7, 32);
+    g.fillRect(x + 43, y - 52, 7, 32);
+    g.fillRect(x - 50, y - 52, 100, 5);
+    // Steep mossy-slate roof — distinct from the houses' red tile.
+    g.fillStyle(0x4a5a3a, 1);
+    g.fillTriangle(x - 58, y - 52, x + 58, y - 52, x, y - 96);
+    g.fillStyle(0x37452c, 1);
+    g.fillRect(x - 58, y - 54, 116, 4);
+    // Big plank door with warm light spilling underneath.
+    g.fillStyle(0x4a3220, 1);
+    g.fillRect(x - 12, y + 16, 24, 26);
+    g.fillStyle(0xd9a44a, 0.55);
+    g.fillRect(x - 12, y + 40, 24, 3);
+    // Amber windows (both storeys) — the tavern reads lit from the road.
+    g.fillStyle(0xd9a44a, 1);
+    g.fillRect(x - 38, y - 14, 14, 13);
+    g.fillRect(x + 24, y - 14, 14, 13);
+    g.fillRect(x - 38, y - 46, 12, 11);
+    g.fillRect(x + 26, y - 46, 12, 11);
+    // Window mullions.
+    g.fillStyle(0x6b4a2f, 1);
+    g.fillRect(x - 32, y - 14, 2, 13);
+    g.fillRect(x + 30, y - 14, 2, 13);
+    // Hanging sign bracket (board itself carries the name label below).
+    g.fillStyle(0x4a3220, 1);
+    g.fillRect(x + 46, y - 30, 4, 22);
+    g.fillRect(x + 34, y - 30, 16, 4);
+    g.fillStyle(0x9a7b4f, 1);
+    g.fillRect(x + 36, y - 26, 12, 10);
+    this.track(this.lightify(g));
+
+    // Tavern name (proximity-faded, like the signs and NPC labels).
+    const t = this.scene.add
+      .text(x, y - 104, obj.text ?? "Inn", {
+        fontFamily: "monospace",
+        fontSize: "11px",
+        color: "#f0d9a8",
+        backgroundColor: "rgba(10,10,14,0.72)",
+        padding: { x: 5, y: 3 },
+      })
+      .setOrigin(0.5, 1)
+      .setDepth(12)
+      .setAlpha(0);
+    this.track(t);
+    this.labels.push({ text: t, x, y: y - 98 });
+  }
+
+  /**
+   * The stable barn attached to an inn: dark planks, a wide braced double
+   * door, and a hayloft gable with hay peeking out. Solid (one tile in the
+   * site-solidity set); the horse pen's fence ring surrounds it.
+   */
+  private buildStable(x: number, y: number): void {
+    const g = this.scene.add.graphics();
+    // Plank walls.
+    g.fillStyle(0x5a4230, 1);
+    g.fillRect(x - 40, y - 12, 80, 52);
+    g.fillStyle(0x4a3626, 1);
+    for (let i = 0; i < 4; i++) g.fillRect(x - 40, y - 4 + i * 12, 80, 2); // plank seams
+    // Low wide roof.
+    g.fillStyle(0x3a2f22, 1);
+    g.fillTriangle(x - 48, y - 12, x + 48, y - 12, x, y - 40);
+    g.fillStyle(0x2a2218, 1);
+    g.fillRect(x - 48, y - 14, 96, 4);
+    // Hayloft gable door + hay peeking out.
+    g.fillStyle(0x2a2218, 1);
+    g.fillRect(x - 8, y - 34, 16, 14);
+    g.fillStyle(0xc2a03e, 1);
+    g.fillRect(x - 6, y - 24, 12, 4);
+    // Wide braced double door.
+    g.fillStyle(0x6b4a2f, 1);
+    g.fillRect(x - 20, y + 12, 40, 28);
+    g.fillStyle(0x4a3220, 1);
+    g.fillRect(x - 1, y + 12, 2, 28); // door split
+    g.fillRect(x - 18, y + 14, 15, 3); // braces
+    g.fillRect(x + 3, y + 14, 15, 3);
+    g.fillRect(x - 18, y + 34, 15, 3);
+    g.fillRect(x + 3, y + 34, 15, 3);
+    this.track(this.lightify(g));
+  }
+
+  /**
+   * Gatepost pair for an open hamlet's feature entrance (forest / water /
+   * farm): two flanking posts with a lintel — the walk-through tile between
+   * them stays clear (non-solid). A faint label names the destination.
+   */
+  private buildGatepost(x: number, y: number, obj: SiteObject): void {
+    const g = this.scene.add.graphics();
+    // Flanking posts at the tile edges, center left walkable.
+    g.fillStyle(0x6b4a2f, 1);
+    g.fillRect(x + 4, y + 6, 8, 46);
+    g.fillRect(x + TILE - 12, y + 6, 8, 46);
+    // Lintel beam + caps.
+    g.fillStyle(0x4a3220, 1);
+    g.fillRect(x + 2, y + 2, TILE - 4, 7);
+    g.fillStyle(0x7d5a3a, 1);
+    g.fillRect(x + 2, y - 2, 12, 5);
+    g.fillRect(x + TILE - 14, y - 2, 12, 5);
+    this.track(this.lightify(g));
+
+    // Destination label (proximity-faded): "To the hunting woods", etc.
+    if (obj.text) {
+      const t = this.scene.add
+        .text(x + TILE / 2, y - 10, obj.text, {
+          fontFamily: "monospace",
+          fontSize: "10px",
+          color: "#cfe0c2",
+          backgroundColor: "rgba(10,10,14,0.66)",
+          padding: { x: 4, y: 2 },
+        })
+        .setOrigin(0.5, 1)
+        .setDepth(12)
+        .setAlpha(0);
+      this.track(t);
+      this.labels.push({ text: t, x: x + TILE / 2, y: y - 4 });
+    }
+  }
+
+  /**
+   * Orchard fruit tree: layered canopy (dark base, mid body, light crown)
+   * with red fruit dots — multi-tone on purpose so orchards read as planted
+   * rows from a distance. Solid (one tile in the site-solidity set).
+   */
+  private buildOrchard(x: number, y: number): void {
+    const g = this.scene.add.graphics();
+    // Trunk.
+    g.fillStyle(0x5a4230, 1);
+    g.fillRect(x + 27, y + 22, 10, 30);
+    // Layered canopy.
+    g.fillStyle(0x2e4a2a, 1);
+    g.fillCircle(x + 32, y + 8, 26);
+    g.fillStyle(0x3e6a34, 1);
+    g.fillCircle(x + 26, y + 4, 18);
+    g.fillCircle(x + 40, y + 10, 16);
+    g.fillStyle(0x54854a, 1);
+    g.fillCircle(x + 24, y - 2, 10);
+    // Fruit dots.
+    g.fillStyle(0xc23b2e, 1);
+    g.fillCircle(x + 20, y + 6, 3);
+    g.fillCircle(x + 40, y + 2, 3);
+    g.fillCircle(x + 32, y + 16, 3);
+    g.fillCircle(x + 46, y + 14, 3);
+    this.track(this.lightify(g));
+  }
+
+  /**
+   * Pasture livestock (decorative, non-solid): chicken / pig / sheep / cow in
+   * the farm pens, plus the inn's pen horse. Each is a tiny multi-tone sprite
+   * sized to read inside a single tile next to the hero.
+   */
+  private buildLivestock(x: number, y: number, obj: SiteObject): void {
+    const g = this.scene.add.graphics();
+    const cx = x + TILE / 2;
+    const cy = y + 36; // feet line, low in the tile
+    switch (obj.text) {
+      case "horse": {
+        // Body + neck + head, dark mane, four legs.
+        g.fillStyle(0x6a4a32, 1);
+        g.fillRect(cx - 18, cy - 22, 34, 14); // body
+        g.fillRect(cx + 12, cy - 34, 10, 16); // neck
+        g.fillRect(cx + 14, cy - 38, 12, 8); // head
+        g.fillStyle(0x2a1f16, 1);
+        g.fillRect(cx + 12, cy - 36, 4, 12); // mane
+        g.fillRect(cx - 16, cy - 8, 4, 8); // legs
+        g.fillRect(cx - 6, cy - 8, 4, 8);
+        g.fillRect(cx + 4, cy - 8, 4, 8);
+        g.fillRect(cx + 12, cy - 8, 4, 8);
+        break;
+      }
+      case "cow": {
+        // White body with black patches, dark head, pink udder.
+        g.fillStyle(0xe8e2d4, 1);
+        g.fillRect(cx - 18, cy - 20, 36, 14);
+        g.fillStyle(0x2a2a2a, 1);
+        g.fillRect(cx - 14, cy - 18, 10, 8);
+        g.fillRect(cx + 4, cy - 14, 9, 7);
+        g.fillRect(cx + 14, cy - 26, 10, 10); // head
+        g.fillStyle(0xe8e2d4, 1);
+        g.fillRect(cx - 14, cy - 6, 4, 6); // legs
+        g.fillRect(cx - 2, cy - 6, 4, 6);
+        g.fillRect(cx + 10, cy - 6, 4, 6);
+        break;
+      }
+      case "sheep": {
+        // Fleecy blob on dark legs with a dark face.
+        g.fillStyle(0xe8e2d4, 1);
+        g.fillCircle(cx, cy - 14, 12);
+        g.fillCircle(cx - 8, cy - 10, 8);
+        g.fillCircle(cx + 8, cy - 10, 8);
+        g.fillStyle(0x3a322a, 1);
+        g.fillRect(cx + 8, cy - 20, 8, 7); // face
+        g.fillRect(cx - 8, cy - 4, 3, 5); // legs
+        g.fillRect(cx + 5, cy - 4, 3, 5);
+        break;
+      }
+      case "pig": {
+        // Pink rounded body, snout, curled tail.
+        g.fillStyle(0xd98a8a, 1);
+        g.fillEllipse(cx, cy - 12, 30, 18);
+        g.fillStyle(0xc47676, 1);
+        g.fillRect(cx + 10, cy - 14, 8, 8); // snout block
+        g.fillStyle(0xd98a8a, 1);
+        g.fillRect(cx + 16, cy - 12, 3, 4);
+        g.fillStyle(0xc47676, 1);
+        g.fillRect(cx - 12, cy - 4, 4, 5); // legs
+        g.fillRect(cx + 6, cy - 4, 4, 5);
+        break;
+      }
+      default: {
+        // Chicken: small white body, red comb, orange beak.
+        g.fillStyle(0xf0ece0, 1);
+        g.fillEllipse(cx, cy - 8, 16, 12);
+        g.fillCircle(cx + 6, cy - 14, 5); // head
+        g.fillStyle(0xc23b2e, 1);
+        g.fillRect(cx + 4, cy - 20, 5, 4); // comb
+        g.fillStyle(0xd9a44a, 1);
+        g.fillRect(cx + 10, cy - 14, 4, 3); // beak
+        g.fillStyle(0x3a322a, 1);
+        g.fillRect(cx - 4, cy - 2, 2, 4); // legs
+        g.fillRect(cx + 2, cy - 2, 2, 4);
+        break;
+      }
+    }
     this.track(this.lightify(g));
   }
 

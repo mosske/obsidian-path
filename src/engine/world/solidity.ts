@@ -75,6 +75,23 @@ function rand2(ix: number, iz: number, k: number): number {
 /** Where a tile's water sits in its depth gradient (rivers + oceans alike). */
 export type WaterKind = "none" | "shallow" | "deep" | "ford";
 
+/**
+ * Road surface on a tile (Part B, §2i B2): wide stone mains between cities,
+ * narrower dirt branches to towns/villages. Roads never change walkability
+ * (they sit on ground that was already walkable) — they clear the tile's
+ * props and repaint the surface in renderer + minimap.
+ */
+export type RoadKind = "stone" | "dirt";
+
+/**
+ * Road surface palette (Part B §2i B2) — single source of truth shared by the
+ * terrain renderer and the minimap, so the world and the corner map can never
+ * disagree about what a stone main or a dirt branch looks like (same pattern
+ * as the shared water depth rings in biomes.ts).
+ */
+export const ROAD_STONE_COLOR = "#8f887a";
+export const ROAD_DIRT_COLOR = "#9a7452";
+
 /** The full solidity/terrain answer for one tile — the single source of truth. */
 export interface TileDescription {
   /** Effective biome key (site override wins over the noise biome). */
@@ -85,6 +102,8 @@ export interface TileDescription {
   depth: number;
   /** True on a mountain pass — a walkable corridor through impassable peaks. */
   pass: boolean;
+  /** Road surface on the tile, or null (roads: Part B §2i B2). */
+  road: RoadKind | null;
   /** True when the tile carries a movement-blocking prop (tree/cactus/boulder). */
   propSolid: boolean;
   /** True when a site structure (fence/house/well) occupies the tile. */
@@ -94,14 +113,17 @@ export interface TileDescription {
 }
 
 /**
- * Environment hooks injected by the scene (both optional — a bare call
+ * Environment hooks injected by the scene (all optional — a bare call
  * describes pure wilderness). `siteBiome` returns the forced ground biome of
  * whichever site contains the tile (null = wilderness); `siteSolid` reports
- * whether a site structure (fence/house/well) stands on the tile.
+ * whether a site structure (fence/house/well) stands on the tile; `roadAt`
+ * returns the road surface on the tile (B2 — wired once the road network is
+ * built, and deliberately absent while roads are being routed).
  */
 export interface SolidityEnv {
   siteBiome?: (tx: number, tz: number) => string | null;
   siteSolid?: (tx: number, tz: number) => boolean;
+  roadAt?: (tx: number, tz: number) => RoadKind | null;
 }
 
 /**
@@ -112,15 +134,18 @@ export interface SolidityEnv {
 export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): TileDescription {
   const siteBiome = env.siteBiome?.(tx, tz) ?? null;
   const structureSolid = env.siteSolid?.(tx, tz) ?? false;
+  const road = env.roadAt?.(tx, tz) ?? null;
 
   // Built ground (sites): never natural-solid (no rivers/mountains/oceans
   // carve through a town or glade), but the site's biome still scatters its
   // natural props exactly like the renderer — the glade's plains keep their
   // sparse trees, the town's paved ground stays clear. Structures (fences,
-  // houses, wells) block on top of that.
+  // houses, wells) block on top of that. Roads clear props (a road never
+  // runs through a tree) but never change the structure answer.
   if (siteBiome !== null) {
     const biome = getBiome(siteBiome);
     const propSolid =
+      road === null &&
       biome !== undefined &&
       biome.prop !== "none" &&
       SOLID_PROPS.has(biome.prop) &&
@@ -130,6 +155,7 @@ export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): Til
       water: "none",
       depth: 0,
       pass: false,
+      road,
       propSolid,
       structureSolid,
       solid: propSolid || structureSolid,
@@ -154,6 +180,7 @@ export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): Til
       water: "none",
       depth: 0,
       pass: false,
+      road,
       propSolid: false,
       structureSolid: false,
       solid: false,
@@ -174,6 +201,7 @@ export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): Til
       water,
       depth,
       pass: false,
+      road,
       propSolid: false,
       structureSolid: false,
       // Shallow banks and fords are wadeable; only the deep bed blocks.
@@ -189,6 +217,7 @@ export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): Til
       water: "none",
       depth: 0,
       pass,
+      road,
       propSolid: false,
       structureSolid: false,
       solid: !pass,
@@ -203,6 +232,7 @@ export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): Til
       water: "deep",
       depth,
       pass: false,
+      road,
       propSolid: false,
       structureSolid: false,
       solid: true,
@@ -211,9 +241,11 @@ export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): Til
 
   // Ordinary ground: the biome's prop roll decides solidity. The roll mirrors
   // the terrain renderer exactly (same hash, same salt 999, same density).
+  // A road surface clears the prop roll (a road never runs through a tree).
   const biomeKey = solveBiome(height, moisture, temp);
   const biome = getBiome(biomeKey);
   const propSolid =
+    road === null &&
     biome !== undefined &&
     biome.prop !== "none" &&
     SOLID_PROPS.has(biome.prop) &&
@@ -223,10 +255,23 @@ export function describeTile(tx: number, tz: number, env: SolidityEnv = {}): Til
     water: "none",
     depth: 0,
     pass: false,
+    road,
     propSolid,
     structureSolid: false,
     solid: propSolid,
   };
+}
+
+/**
+ * True when tile (tx, tz) is corrupted Veil ground — the same center-point
+ * corruption sample describeTile uses for its Veil branch. Placement code
+ * (settlement rects) uses this to keep cities off corruption without having
+ * to re-derive the threshold.
+ */
+export function isVeilTile(tx: number, tz: number): boolean {
+  const cx = (tx + 0.5) * TILE;
+  const cz = (tz + 0.5) * TILE;
+  return sampleCorruption(cx, cz) > VEIL_THRESHOLD;
 }
 
 /**
