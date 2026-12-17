@@ -27,6 +27,12 @@ export interface HudSnapshot {
    * action is animating, "enemies" = the pack is acting, "dead" = run over.
    */
   turn: string;
+  /**
+   * Active biome-harshness status label ("Frostbite" | "Heatstroke" | null) —
+   * the HUD badge that makes tick damage a VISIBLE damage source (set by the
+   * scene when a harsh biome is entered/left, cleared on run reset).
+   */
+  harshness: string | null;
 }
 
 interface RespawnResult {
@@ -75,6 +81,8 @@ export class GameManager {
   };
   /** Turn-loop state, pushed here by the scene's TurnDirector for the HUD. */
   private turn = "player";
+  /** Active harshness status label, pushed here by the scene for the HUD badge. */
+  private harshness: string | null = null;
 
   get isGameOver(): boolean {
     return !this.player.isAlive;
@@ -178,6 +186,7 @@ export class GameManager {
     this._wasAlive = true;
     this.turn = "player";
     this.clock = { day: 1, hour: 9, phase: "day" };
+    this.harshness = null;
   }
 
   /** Persist the current run immediately (a checkpoint) without descending deeper. */
@@ -209,6 +218,15 @@ export class GameManager {
     }
   }
 
+  /**
+   * The scene pushes the active biome-harshness status here (entry/exit only —
+   * severity changes within the same source stay silent). Null clears the HUD
+   * badge when leaving a harsh biome.
+   */
+  public setHarshness(status: string | null): void {
+    this.harshness = status;
+  }
+
   /** Current HUD-relevant state as a plain object. */
   snapshot(): HudSnapshot {
     return {
@@ -221,6 +239,7 @@ export class GameManager {
       hour: this.clock.hour,
       phase: this.clock.phase,
       turn: this.turn,
+      harshness: this.harshness,
     };
   }
 }

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Compass, Download, Heart, Moon, ScrollText, Skull, Sparkles, Sun, User } from "lucide-react";
+import { Compass, Download, Flame, Heart, Moon, ScrollText, Skull, Snowflake, Sparkles, Sun, User } from "lucide-react";
 import { initGame } from "@/engine";
 import { getInstance } from "@/engine/gameState/gameManager";
 import { CharacterStore } from "@/engine/gameState/character";
@@ -38,6 +38,11 @@ interface HudState {
   phase: string;
   /** Turn-loop phase for the HUD indicator ("player" | "enemies" | "dead"). */
   turn: string;
+  /**
+   * Active biome-harshness status ("Frostbite" | "Heatstroke" | null) — the
+   * badge that makes Frost/Ember tick damage a visible damage source.
+   */
+  harshness: string | null;
 }
 
 const HUD_POLL_MS = 100; // ~10Hz is plenty for a bar readout
@@ -70,6 +75,7 @@ export default function GamePage() {
     hour: 9,
     phase: "day",
     turn: "player",
+    harshness: null,
   });
 
   // Mount the Phaser game into the canvas container once the DOM is ready.
@@ -408,6 +414,19 @@ export default function GamePage() {
                 reads away from your thumb when held sideways. */}
             <HudPanel className="min-w-0 flex-1 overflow-hidden">
               <Stat icon={<Heart className="h-3 w-3 sm:h-4 sm:w-4 md:h-5 md:w-5 text-ember" />} label="Vitality" value={hud.vitality} max={hud.maxVitality} />
+              {hud.harshness && (
+                <div
+                  className="mt-1 flex min-w-0 items-center gap-1.5 truncate font-mono uppercase tracking-widest text-[10px] sm:text-xs"
+                  style={{ color: hud.harshness === "Frostbite" ? "#9fd8ff" : "#e0785a" }}
+                >
+                  {hud.harshness === "Frostbite" ? (
+                    <Snowflake className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                  ) : (
+                    <Flame className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                  )}
+                  <span className="truncate">{hud.harshness}</span>
+                </div>
+              )}
               <div className="mt-1 flex min-w-0 items-center gap-1.5 truncate font-mono uppercase tracking-widest text-frost sm:text-xs md:tracking-widest">
                 <Compass className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
                 <span className="truncate">The Obsidian Path</span>
@@ -429,6 +448,19 @@ export default function GamePage() {
             {/* Left column in portrait: identity + stats. */}
             <HudPanel className="min-w-0 flex-1 overflow-hidden">
               <Stat icon={<Heart className="h-3 w-3 sm:h-4 sm:w-4 text-ember" />} label="Vitality" value={hud.vitality} max={hud.maxVitality} />
+              {hud.harshness && (
+                <div
+                  className="mt-1 flex min-w-0 items-center gap-1.5 truncate font-mono uppercase tracking-wider sm:tracking-widest text-[10px] sm:text-xs"
+                  style={{ color: hud.harshness === "Frostbite" ? "#9fd8ff" : "#e0785a" }}
+                >
+                  {hud.harshness === "Frostbite" ? (
+                    <Snowflake className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                  ) : (
+                    <Flame className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                  )}
+                  <span className="truncate">{hud.harshness}</span>
+                </div>
+              )}
               <div className="mt-1 flex min-w-0 items-center gap-1.5 truncate text-[10px] sm:text-xs font-mono uppercase tracking-wider sm:tracking-widest text-frost">
                 <Compass className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
                 <span className="truncate">The Obsidian Path</span>

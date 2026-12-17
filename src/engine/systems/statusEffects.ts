@@ -62,16 +62,27 @@ export class StatusEffectSystem {
    * are far smaller than a tick interval, so time accumulates and a tick fires
    * whenever the accumulated total crosses the interval (with the remainder
    * carried over — no dropped ticks at low frame rates).
+   *
+   * Tick cap (unexplained-death fix): a backgrounded tab can hand update() a
+   * multi-second delta on return; without a cap, ONE frame could land dozens
+   * of harshness ticks at once — a burst of chip damage that reads as a phantom
+   * death. At most MAX_TICKS_PER_FRAME land; overflow time is dropped (the
+   * player was off-screen through it anyway) and the accumulator resets so the
+   * next tick starts clean.
    */
   update(delta: number): void {
     if (!this.activePreset) return; // neutral biome — nothing to do
 
     this._accum += delta;
     const interval = this.activePreset.tickMs / 1000; // seconds
-    while (this._accum >= interval) {
+    const MAX_TICKS_PER_FRAME = 2;
+    let ticks = 0;
+    while (this._accum >= interval && ticks < MAX_TICKS_PER_FRAME) {
       this._accum -= interval;
+      ticks++;
       this.takeDamage(this.activePreset.damagePerTick);
     }
+    if (this._accum >= interval) this._accum = 0; // drop the burst remainder
   }
 
   /**

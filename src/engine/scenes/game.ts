@@ -43,7 +43,7 @@ import { generateSites, generateFarmPlans, makeSettlementSite, worldToTile } fro
 import { generateSettlements, type Settlement } from "../world/settlements";
 import { buildRoadNetwork } from "../world/roads";
 import { findPath, nearestWalkableTile, type Tile } from "../world/pathfind";
-import { createSolidityQuery, type SolidityQuery } from "../world/solidity";
+import { createSolidityQuery, type SolidityEnv, type SolidityQuery } from "../world/solidity";
 import { getTownState, type TownSnapshot } from "../gameState/townState";
 import { getQuestSystem } from "../gameState/quests";
 import { isWorldInputEnabled } from "../gameState/uiInput";
@@ -99,7 +99,7 @@ export class GameScene extends Phaser.Scene {
   /** Turn-based core: one player action -> one enemy action each -> repeat. */
   private director!: TurnDirector;
   private effects!: EffectSystem;
-  private touch!: TouchInput;
+  private touch?: TouchInput;
   private gameManager!: GameManager;
   /**
    * Sites (overhaul M3): the tutorial glade + the run's starting town. Built
@@ -356,29 +356,46 @@ export class GameScene extends Phaser.Scene {
     const gm = getInstance();
     this.gameManager = gm;
     const town = getTownState().ensureTown();
-    const settlements = generateSettlements({ tx: town.tx, tz: town.tz });
-    // Farm plans ride alongside the sites: the home town's ring is keyed
-    // "town" (it is not re-placed by generateSettlements — townState owns
-    // it), every generated settlement's ring is keyed by its id.
-    const farmPlans = generateFarmPlans(settlements, { tx: town.tx, tz: town.tz });
-    const sites = [
-      ...generateSites(town, town.name, farmPlans.get("town")),
-      ...settlements.map((s) => makeSettlementSite(s, farmPlans.get(s.id))),
-    ];
-    const siteManager = new SiteManager(this, sites, {
-      combat: this.combat,
-      pointLights: this.pointLights,
-      lighting: this.lighting,
-      onPortalStep: () => this.travelToTown(),
-      invalidateLight: (key) => this.occlusion?.invalidate(key),
-    });
-    this.siteManager = siteManager;
-    // The combat system consults the sites for two seams: safe ground fields
-    // no encounters, and site ground wins over the noise biome (so a town
-    // sitting on Veil-colored noise never spawns horrors or ticks harshness).
-    this.combat.setSafeZoneCheck((x, y) => siteManager.isSafe(x, y));
-    this.combat.setBiomeOverride((x, y) => siteManager.biomeAt(x, y));
-    await this.siteManager.build();
+    // BOOT HARDENING (FLOOR 0 crash fix): world generation, site building,
+    // road routing, and the first encounter spawn are the only blocks between
+    // "systems exist" and "bindings run" (touch/keyboard/minimap further
+    // down). A throw in any of them used to abort create() before those
+    // bindings — the update() guard then no-oped forever and New Game booted
+    // into a black, unresponsive scene (the PROJECT.md create()-abort class of
+    // bug). Every block below now fails soft: the run continues on the
+    // tutorial glade with whichever subsystems survived, and the failure is
+    // logged for diagnosis instead of bricking the boot.
+    let settlements: Settlement[] = [];
+    try {
+      settlements = generateSettlements({ tx: town.tx, tz: town.tz });
+      // Farm plans ride alongside the sites: the home town's ring is keyed
+      // "town" (it is not re-placed by generateSettlements — townState owns
+      // it), every generated settlement's ring is keyed by its id.
+      const farmPlans = generateFarmPlans(settlements, { tx: town.tx, tz: town.tz });
+      const sites = [
+        ...generateSites(town, town.name, farmPlans.get("town")),
+        ...settlements.map((s) => makeSettlementSite(s, farmPlans.get(s.id))),
+      ];
+      const siteManager = new SiteManager(this, sites, {
+        combat: this.combat,
+        pointLights: this.pointLights,
+        lighting: this.lighting,
+        onPortalStep: () => this.travelToTown(),
+        invalidateLight: (key) => this.occlusion?.invalidate(key),
+      });
+      this.siteManager = siteManager;
+      // The combat system consults the sites for two seams: safe ground fields
+      // no encounters, and site ground wins over the noise biome (so a town
+      // sitting on Veil-colored noise never spawns horrors or ticks harshness).
+      this.combat.setSafeZoneCheck((x, y) => siteManager.isSafe(x, y));
+      this.combat.setBiomeOverride((x, y) => siteManager.biomeAt(x, y));
+      await this.siteManager.build();
+    } catch (err) {
+      console.error("[GameScene] site generation/build failed — continuing without settlements", err);
+      this.siteManager = undefined;
+      this.combat.setSafeZoneCheck(() => false);
+      this.combat.setBiomeOverride(() => null);
+    }
 
     // Milestone 6 (§2h): the world's collision truth. One cached solidity
     // query over the seeded noise fields (deep water, mountains + passes,
@@ -391,10 +408,14 @@ export class GameScene extends Phaser.Scene {
     // world is exactly right), then the scene's query is re-keyed WITH the
     // painted road surfaces. The swap is paint-only: movement, occlusion, and
     // steps see the same world they did before the roads existed.
+    // wireRoadNetwork itself guarantees `this.solidity` (on a routing failure
+    // it falls back to the structure-only query), so no reader is ever left
+    // without a collision truth.
     this.wireRoadNetwork(settlements, { tx: town.tx, tz: town.tz });
     // The combat system refuses to spawn packs on blockers and steps its foes
-    // around them (same seam the safe-zone + biome overrides use).
-    this.combat.setSolidityCheck((x, y) => this.solidity.isSolidAtWorld(x, y));
+    // around them (same seam the safe-zone + biome overrides use). Optional
+    // chaining: even a failed wiring must never throw mid-encounter.
+    this.combat.setSolidityCheck((x, y) => this.solidity?.isSolidAtWorld(x, y) ?? false);
     this.events.on("destroy", () => {
       this.siteManager?.destroy();
       // Drop the minimap frame so the title screen (and the next run's first
@@ -402,7 +423,11 @@ export class GameScene extends Phaser.Scene {
       getMinimapStore().reset();
     });
 
-    await this.combat.spawnNearPlayer();
+    try {
+      await this.combat.spawnNearPlayer();
+    } catch (err) {
+      console.error("[GameScene] first encounter spawn failed — run starts clear", err);
+    }
 
     // Turn loop (overhaul M1): the director owns the phase machine — the
     // player submits exactly one action per turn (step / attack / dodge /
@@ -425,9 +450,20 @@ export class GameScene extends Phaser.Scene {
     // Biome-harshness effects (Frost/Ember tick damage regardless of hit-stop). The
     // system only ever calls Player.takeDamage() and reports transitions via the sfx.
     this.statusEffects = new StatusEffectSystem(
-      (amount) => this.player?.takeDamage(amount),
-      () => {
+      (amount) => {
+        // Unexplained-death fix: only pop the flourish when damage actually
+        // landed — takeDamage gates on i-frames, so a dodge-blocked tick stays
+        // silent instead of lying about a hit.
+        const before = this.player?.currentVitality ?? 0;
+        this.player?.takeDamage(amount);
+        const after = this.player?.currentVitality ?? 0;
+        if (after < before) this.harshnessFeedback(before - after);
+      },
+      (preset) => {
         if (this.audio.enabled) this.audio.onSfx("harshness");
+        // HUD badge: surface the status while it bites, clear it on exit —
+        // tick damage is now a VISIBLE damage source end to end.
+        this.gameManager?.setHarshness(preset ? preset.statusName : null);
       },
     );
     this.wardens = new WardenManager();
@@ -436,63 +472,71 @@ export class GameScene extends Phaser.Scene {
       if (!this.boss) this.spawnWarden(this.combat.biomeAt(this.player.x, this.player.y) ?? null);
     });
 
-    // Inventory singleton — bind the LIVE player object (not a snapshot copy)
-    // so consumable healing writes straight through to its vitality fields,
-    // and wire the use hook: temporary buffs ride the CharacterStore (so they
-    // fold into the same stat pipeline as equipment bonuses) and heals fire a
-    // floating flourish.
-    const inv = InventoryStore.getInstance();
-    inv.setPlayerRef(this.player);
-    inv.onUseConsumable = (item) => {
-      const char = CharacterStore.getInstance();
-      char.applyBuff(item.effect?.buff);
-      const heal = item.effect?.heal ?? 0;
-      if (heal > 0) this.healFeedback(heal);
-    };
-
-    // Character sheet wiring. Stats drive combat feel — melee damage, movement
-    // speed, and dodge cooldown are read live from the store on every call (the
-    // player holds only the reader, never the store). CON sets max vitality;
-    // appearance edits re-bake the sprite so the hero in-world matches the doll.
-    const char = CharacterStore.getInstance();
-    this.player.setStatModifiers(() => {
-      const t = char.totalStats(equipmentBonuses());
-      return {
-        damageBonus: meleeDamageBonus(t.derived.meleePower),
-        speedMult: speedMultiplier(t.base.dex),
-        dodgeCooldownMs: dodgeCooldownMs(t.base.dex),
-      };
-    });
-    this.refreshCharacterVitality();
-    // Bootstrap the role's starting kit once (items are deduped by key, so a
-    // re-entry after reload simply re-grants the same gear — never duplicates).
-    this.grantStartingGear();
-    const unsubChar = char.onChange(() => {
-      this.refreshCharacterVitality();
-      // Appearance is null until the creation flow seals a choice; the player
-      // keeps its built-in default bake until then.
-      const look = char.currentAppearance;
-      if (look) this.player.setAppearance(look);
-      // Creation can happen AFTER the scene boots (first-launch overlay), so
-      // re-run the bootstrap here too. It is idempotent: items dedupe by key
-      // and equipping only fills empty slots.
-      this.grantStartingGear();
-    });
-    const initialLook = char.currentAppearance;
-    if (initialLook) this.player.setAppearance(initialLook);
-    this.events.on("destroy", unsubChar);
-
-    // Equip-aware visuals: feed the player a live reader of its weapon/armor so an
-    // equippable item widens the attack arc and nudges movement speed without this
-    // entity importing the inventory singleton. Reads the store's equipped slots on
-    // each call, mapping slot keys back to their owned ItemDef templates.
-    this.player.setEquipmentProvider(() => {
+    // BOOT HARDENING: the store wiring below feeds the player live stats/gear,
+    // but nothing here is required for the scene to render or for camera,
+    // controls, or the minimap to bind — a failure degrades stats/gear, it
+    // must never abort create() before those bindings.
+    try {
+      // Inventory singleton — bind the LIVE player object (not a snapshot copy)
+      // so consumable healing writes straight through to its vitality fields,
+      // and wire the use hook: temporary buffs ride the CharacterStore (so they
+      // fold into the same stat pipeline as equipment bonuses) and heals fire a
+      // floating flourish.
       const inv = InventoryStore.getInstance();
-      return {
-        weapon: inv.equipped.weapon ? inv.find(inv.equipped.weapon) : undefined,
-        armor: inv.equipped.armor ? inv.find(inv.equipped.armor) : undefined,
+      inv.setPlayerRef(this.player);
+      inv.onUseConsumable = (item) => {
+        const char = CharacterStore.getInstance();
+        char.applyBuff(item.effect?.buff);
+        const heal = item.effect?.heal ?? 0;
+        if (heal > 0) this.healFeedback(heal);
       };
-    });
+
+      // Character sheet wiring. Stats drive combat feel — melee damage, movement
+      // speed, and dodge cooldown are read live from the store on every call (the
+      // player holds only the reader, never the store). CON sets max vitality;
+      // appearance edits re-bake the sprite so the hero in-world matches the doll.
+      const char = CharacterStore.getInstance();
+      this.player.setStatModifiers(() => {
+        const t = char.totalStats(equipmentBonuses());
+        return {
+          damageBonus: meleeDamageBonus(t.derived.meleePower),
+          speedMult: speedMultiplier(t.base.dex),
+          dodgeCooldownMs: dodgeCooldownMs(t.base.dex),
+        };
+      });
+      this.refreshCharacterVitality();
+      // Bootstrap the role's starting kit once (items are deduped by key, so a
+      // re-entry after reload simply re-grants the same gear — never duplicates).
+      this.grantStartingGear();
+      const unsubChar = char.onChange(() => {
+        this.refreshCharacterVitality();
+        // Appearance is null until the creation flow seals a choice; the player
+        // keeps its built-in default bake until then.
+        const look = char.currentAppearance;
+        if (look) this.player.setAppearance(look);
+        // Creation can happen AFTER the scene boots (first-launch overlay), so
+        // re-run the bootstrap here too. It is idempotent: items dedupe by key
+        // and equipping only fills empty slots.
+        this.grantStartingGear();
+      });
+      const initialLook = char.currentAppearance;
+      if (initialLook) this.player.setAppearance(initialLook);
+      this.events.on("destroy", unsubChar);
+
+      // Equip-aware visuals: feed the player a live reader of its weapon/armor so an
+      // equippable item widens the attack arc and nudges movement speed without this
+      // entity importing the inventory singleton. Reads the store's equipped slots on
+      // each call, mapping slot keys back to their owned ItemDef templates.
+      this.player.setEquipmentProvider(() => {
+        const inv = InventoryStore.getInstance();
+        return {
+          weapon: inv.equipped.weapon ? inv.find(inv.equipped.weapon) : undefined,
+          armor: inv.equipped.armor ? inv.find(inv.equipped.armor) : undefined,
+        };
+      });
+    } catch (err) {
+      console.error("[GameScene] character/inventory wiring failed — running with defaults", err);
+    }
 
     // On-screen touch controls (Milestone 4, §2h; Part A §2i): a compact 4-way
     // D-pad (bottom-left, hideable via Settings → "Show D-pad"), swipe-to-step +
@@ -500,20 +544,27 @@ export class GameScene extends Phaser.Scene {
     // (bottom-right). The old third bag/padlock button was removed — the React
     // hotbar owns Inventory. Decoupled from movement so keyboard and touch
     // coexist on desktop; only touch drives input on mobile.
-    this.touch = new TouchInput({
-      // Turn-based: a D-pad tap / hold-repeat / swipe each fire ONE step through
-      // the same submitStep the keyboard uses (the director drops off-turn calls).
-      step: (dx, dy) => this.submitStep(dx, dy),
-      attack: () => this.submitAttack(),
-      dodge: () => this.submitDodge(),
-      // A world tap (open ground, not a control): route to move/engage/interact.
-      worldTap: (pointer) => this.onWorldTap(pointer),
-    });
-    this.touch.bind(this); // attach pointer listeners to THIS scene
-    // Explicit teardown (M4): drop the D-pad/button graphics + pointer listeners
-    // when the scene is destroyed, mirroring the siteManager/effects cleanup so a
-    // scene restart never leaks a stale control layer.
-    this.events.on("destroy", () => this.touch?.destroy());
+    // BOOT HARDENING: a touch-control failure must never abort create() — the
+    // keyboard bindings below still bind, and update() guards every touch use.
+    try {
+      this.touch = new TouchInput({
+        // Turn-based: a D-pad tap / hold-repeat / swipe each fire ONE step through
+        // the same submitStep the keyboard uses (the director drops off-turn calls).
+        step: (dx, dy) => this.submitStep(dx, dy),
+        attack: () => this.submitAttack(),
+        dodge: () => this.submitDodge(),
+        // A world tap (open ground, not a control): route to move/engage/interact.
+        worldTap: (pointer) => this.onWorldTap(pointer),
+      });
+      this.touch.bind(this); // attach pointer listeners to THIS scene
+      // Explicit teardown (M4): drop the D-pad/button graphics + pointer listeners
+      // when the scene is destroyed, mirroring the siteManager/effects cleanup so a
+      // scene restart never leaks a stale control layer.
+      this.events.on("destroy", () => this.touch?.destroy());
+    } catch (err) {
+      console.error("[GameScene] touch controls failed to bind — keyboard still active", err);
+      this.touch = undefined;
+    }
 
     // Keyboard intents (desktop): WASD/arrows step, Space/J attack,
     // Shift/K dodge, E wait. Every handler funnels through the same
@@ -624,12 +675,22 @@ export class GameScene extends Phaser.Scene {
     // GameManager's run-scoped singleton state (floor, kills, turn, clock,
     // death guard) so a fresh run can never inherit stale Day 2 / Floor 3
     // values from a previous session.
-    const pendingLoad = consumePendingLoad();
-    if (pendingLoad) {
-      const rec = SaveManager.getSave(pendingLoad);
-      if (rec) void this.applySave(rec);
-    } else {
-      this.gameManager.resetRunState();
+    try {
+      const pendingLoad = consumePendingLoad();
+      if (pendingLoad) {
+        const rec = SaveManager.getSave(pendingLoad);
+        if (rec) void this.applySave(rec);
+      } else {
+        this.gameManager.resetRunState();
+      }
+    } catch (err) {
+      // BOOT HARDENING: a corrupt/odd save must never leave the run half-bound.
+      console.error("[GameScene] boot save/load failed — starting a fresh run", err);
+      try {
+        this.gameManager.resetRunState();
+      } catch {
+        /* resetRunState itself failed — nothing left to do */
+      }
     }
 
     // Tear down the feedback system when this scene is destroyed.
@@ -1448,32 +1509,18 @@ export class GameScene extends Phaser.Scene {
   }
 
   /**
-   * Re-tint the Veil-corrupted zone glow for the biome just entered. The whole
-   * current world is Veil-touched (obsidian wastes, ember hollows, frostreach),
-   * so every biome carries a soft colored pool around the player: violet for
-   * the wastes, warm ember for the hollows, cold blue for the reach. The pool
-   * swells after dusk (Phase D: the sky clock's phase is passed in), so the
-   * Veil reads as stirring in the dark.
+   * Veil-corrupted zone glow — DISABLED (fix: washed-out daylight).
+   *
+   * This used to glue a 260–300px additive light pool to the player in EVERY
+   * biome (violet wastes / ember hollows / frostreach / town hearth), which
+   * washed out the daylight terrain and the hero sprite and read as a bright
+   * radial halo around the character. The halo is gone: the method now only
+   * detaches the legacy `zone:glow` key (idempotent — a no-op when nothing is
+   * attached) and never re-attaches. Equipment torches (`player:light`) and
+   * enemy eye-lights are separate and untouched.
    */
-  private retintZoneGlow(biomeKey: string | null, phase: DayPhase | null = null): void {
-    const tints: Record<string, { color: number; radius: number; intensity: number }> = {
-      obsidian: { color: 0x6a4fc0, radius: 300, intensity: 0.2 },
-      ember: { color: 0xd94f3d, radius: 280, intensity: 0.18 },
-      frost: { color: 0x6b9fd8, radius: 280, intensity: 0.18 },
-      town: { color: 0xd9b36c, radius: 260, intensity: 0.12 }, // warm hearth-glow
-    };
-    const tint = (biomeKey && tints[biomeKey]) || tints.obsidian;
-    const phaseBoost =
-      phase === "night" ? 1.8 : phase === "dusk" || phase === "dawn" ? 1.25 : 1;
-    this.pointLights.attach("zone:glow", {
-      radius: tint.radius,
-      color: tint.color,
-      intensity: tint.intensity * phaseBoost,
-      follows: () => {
-        const p = this.player?.worldPos;
-        return p ? { x: p.x, y: p.y } : null;
-      },
-    });
+  private retintZoneGlow(_biomeKey: string | null, _phase: DayPhase | null = null): void {
+    this.pointLights?.detach("zone:glow");
   }
 
   /**
@@ -1554,6 +1601,25 @@ export class GameScene extends Phaser.Scene {
     this.tweens.add({ targets: t, y: this.player.y - 48, alpha: 0, duration: 600, onComplete: () => t.destroy() });
   }
 
+  /**
+   * Floating "-n" flourish for a biome-harshness tick (unexplained-death fix).
+   * Frost/Ember damage used to land with only the generic hit flash — easy to
+   * miss, easy to die to without seeing why. Each landed tick now pops its own
+   * number (cold blue for Frostbite, ember orange for Heatstroke) so the damage
+   * source is always on screen.
+   */
+  private harshnessFeedback(amount: number): void {
+    if (!this.player || amount <= 0) return;
+    const frosty = this.statusEffects?.activeKey === "Frostbite";
+    const t = this.add.text(this.player.x, this.player.y - 24, `-${amount}`, {
+      fontFamily: "monospace",
+      fontSize: "22px",
+      color: frosty ? "#9fd8ff" : "#e0785a",
+    }).setOrigin(0.5).setDepth(12);
+    t.setAlpha(1);
+    this.tweens.add({ targets: t, y: this.player.y - 44, alpha: 0, duration: 550, onComplete: () => t.destroy() });
+  }
+
   // --- Part B §2i B2: settlements + road network -------------------------------
 
   /**
@@ -1575,13 +1641,22 @@ export class GameScene extends Phaser.Scene {
     // Routing query: structures only, NO road info — roads are painted after
     // routing and must never influence the routing that created them.
     const routingQuery = createSolidityQuery(siteEnv);
-    const network = buildRoadNetwork(
-      settlements,
-      town,
-      (tx, tz) => routingQuery.isWalkable(tx, tz),
-    );
-    // Final query: the same world WITH the road surfaces wired in.
-    this.solidity = createSolidityQuery({ ...siteEnv, roadAt: network.roadAt });
+    // BOOT HARDENING: a routing failure must never leave the scene without a
+    // collision truth — fall back to the structure-only query (no roads
+    // painted) so steps, spawns, occlusion, and the minimap all keep working.
+    let queryEnv: SolidityEnv = siteEnv;
+    try {
+      const network = buildRoadNetwork(
+        settlements,
+        town,
+        (tx, tz) => routingQuery.isWalkable(tx, tz),
+      );
+      // Final query: the same world WITH the road surfaces wired in.
+      queryEnv = { ...siteEnv, roadAt: network.roadAt };
+    } catch (err) {
+      console.error("[GameScene] road routing failed — painting no roads this run", err);
+    }
+    this.solidity = createSolidityQuery(queryEnv);
     // Terrain repaints from the new truth (the road surfaces are new pixels).
     this.terrain?.invalidate();
   }
