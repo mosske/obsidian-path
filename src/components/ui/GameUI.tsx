@@ -13,6 +13,7 @@ import { CharacterCreation } from "@/components/ui/CharacterCreation";
 import { RestModal } from "@/components/ui/RestModal";
 import { ShopModal } from "@/components/ui/ShopModal";
 import { QuestDialog } from "@/components/ui/QuestDialog";
+import { TrainerDialog } from "@/components/ui/TrainerDialog";
 import { QuestJournal } from "@/components/ui/QuestJournal";
 import Minimap from "@/components/ui/Minimap";
 import { getQuestSystem, QUEST_UPDATE_EVENT, type QuestView } from "@/engine/gameState/quests";
@@ -502,8 +503,9 @@ export default function GamePage() {
       )}
 
       {/* NPC dialogs (overhaul M3b): tapping the town vendor opens the shop,
-          tapping the elder opens the quest dialog. Routed from the decoupled
-          `obsidian-interact` event; the dim backdrop closes on outside tap. */}
+          the elder opens the quest dialog, and the tutorial trainer opens the
+          combat brief. Routed from the decoupled `obsidian-interact` event;
+          the dim backdrop closes on outside tap. */}
       {npc?.kind === "vendor" && (
         <div className="pointer-events-auto absolute inset-0 z-32 flex items-center justify-center p-2 sm:p-4">
           <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setNpc(null)} />
@@ -521,6 +523,16 @@ export default function GamePage() {
             className="relative w-[min(94vw,24rem)]"
             giverName={npc.name}
             questId={npc.id.startsWith("quest:") ? npc.id.slice("quest:".length) : npc.id}
+            onClose={() => setNpc(null)}
+          />
+        </div>
+      )}
+      {npc?.kind === "trainer" && (
+        <div className="pointer-events-auto absolute inset-0 z-32 flex items-center justify-center p-2 sm:p-4">
+          <div className="absolute inset-0 bg-slate-950/70 backdrop-blur-sm" onClick={() => setNpc(null)} />
+          <TrainerDialog
+            className="relative w-[min(94vw,24rem)]"
+            trainerName={npc.name}
             onClose={() => setNpc(null)}
           />
         </div>

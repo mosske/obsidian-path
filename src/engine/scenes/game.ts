@@ -1239,9 +1239,10 @@ export class GameScene extends Phaser.Scene {
   /**
    * Rebuild one minimap frame: a 25×25 tile patch centered on the player,
    * every cell's color taken from the SAME solidity query that blocks steps
-   * and routes A* — so the map never shows a walkable lie. Wayfinding marker:
-   * nearest living quest target (gold) if one is alive, else the town anchor
-   * (cyan); the HUD clamps off-patch markers to the rim as guide arrows.
+   * and routes A* — so the map never shows a walkable lie. Wayfinding markers
+   * ride along: the town anchor (cyan), the tutorial portal while the hero is
+   * near it (violet), and up to three nearest living quest targets (gold);
+   * the HUD clamps off-patch markers to the rim as guide arrows.
    */
   private pushMinimapFrame(): void {
     if (!this.solidity) return;
@@ -1264,41 +1265,57 @@ export class GameScene extends Phaser.Scene {
       colors,
       solids,
       playerTile: pt,
-      marker: this.findWaypointMarker(pt),
+      markers: this.buildMinimapMarkers(pt),
       stamp: ++this._minimapStamp,
     });
   }
 
+  /** Portal marker stays visible this many tiles around the disc. */
+  private static readonly PORTAL_MARKER_RANGE = 24;
+  /** Cap on simultaneously-tracked quest-target markers. */
+  private static readonly QUEST_MARKER_MAX = 3;
+
   /**
-   * The current wayfinding marker: the nearest living foe whose flavor key
-   * matches the active quest's target (only while the quest is open and
-   * unfinished), otherwise the town spawn anchor so the way home is always
-   * findable. Null when nothing is tracked.
+   * The current wayfinding markers: the town spawn anchor (cyan — the way to
+   * the first village is always findable), the tutorial portal (violet — only
+   * while the hero is near it, since travel is one-way and a distant portal
+   * marker would promise a trip that can't be taken), and up to
+   * QUEST_MARKER_MAX nearest living foes whose flavor key matches the active
+   * quest's target (gold, only while the quest is open and unfinished).
    */
-  private findWaypointMarker(pt: { tx: number; tz: number }): MinimapMarker | null {
-    const quest = getQuestSystem().view();
-    if (quest && !quest.completed && quest.objective === "kill") {
-      let best: Enemy | null = null;
-      let bestDist = Infinity;
-      for (const e of this.combat.aliveEnemies()) {
-        if (e.getFlavorKey() !== quest.targetKey) continue;
-        const d = (e.x - this.player.x) ** 2 + (e.y - this.player.y) ** 2;
-        if (d < bestDist) {
-          bestDist = d;
-          best = e;
-        }
-      }
-      if (best) {
-        const et = worldToTile(best.x, best.y);
-        return { dx: et.tx - pt.tx, dz: et.tz - pt.tz, label: quest.title, kind: "quest" };
-      }
-    }
+  private buildMinimapMarkers(pt: { tx: number; tz: number }): MinimapMarker[] {
+    const markers: MinimapMarker[] = [];
+    // Town anchor: the standing destination marker.
     const town = this.siteManager?.townSpawnAnchor();
     if (town) {
       const tt = worldToTile(town.x, town.y);
-      return { dx: tt.tx - pt.tx, dz: tt.tz - pt.tz, label: "Town", kind: "town" };
+      markers.push({ dx: tt.tx - pt.tx, dz: tt.tz - pt.tz, label: "Town", kind: "town" });
     }
-    return null;
+    // Tutorial portal: near the disc only (see the class doc above).
+    const portal = this.siteManager?.portalTile();
+    if (portal) {
+      const pdx = portal.tx - pt.tx;
+      const pdz = portal.tz - pt.tz;
+      if (Math.max(Math.abs(pdx), Math.abs(pdz)) <= GameScene.PORTAL_MARKER_RANGE) {
+        markers.push({ dx: pdx, dz: pdz, label: "Portal", kind: "portal" });
+      }
+    }
+    // Quest targets: the nearest few living foes matching the active kill
+    // quest's target key.
+    const quest = getQuestSystem().view();
+    if (quest && !quest.completed && quest.objective === "kill") {
+      const hits: { e: Enemy; d: number }[] = [];
+      for (const e of this.combat.aliveEnemies()) {
+        if (e.getFlavorKey() !== quest.targetKey) continue;
+        hits.push({ e, d: (e.x - this.player.x) ** 2 + (e.y - this.player.y) ** 2 });
+      }
+      hits.sort((a, b) => a.d - b.d);
+      for (const h of hits.slice(0, GameScene.QUEST_MARKER_MAX)) {
+        const et = worldToTile(h.e.x, h.e.y);
+        markers.push({ dx: et.tx - pt.tx, dz: et.tz - pt.tz, label: quest.title, kind: "quest" });
+      }
+    }
+    return markers;
   }
 
   /**
@@ -1693,6 +1710,35 @@ export class GameScene extends Phaser.Scene {
     this.cameras.main.flash(280, 138, 92, 246); // violet shimmer
     this.player.moveTo(anchor.x, anchor.y);
     if (this.audio.enabled) this.audio.onSfx("fragment"); // reuse the reward chime
+    // Arrival orientation: once the flash settles, point the newcomer at the
+    // first quest — the portal drops them at the gate with no context.
+    this.time.delayedCall(320, () => this.arrivalFeedback());
+  }
+
+  /**
+   * Floating "find the quest-giver" flourish after portal arrival in town:
+   * gold, readable, and gone in a couple of seconds — orientation, not noise.
+   */
+  private arrivalFeedback(): void {
+    if (!this.player) return;
+    const t = this.add
+      .text(this.player.x, this.player.y - 30, "Find Elder Rowan — the gold '!'", {
+        fontFamily: "monospace",
+        fontSize: "14px",
+        color: "#ffd166",
+        backgroundColor: "rgba(10,10,14,0.72)",
+        padding: { x: 6, y: 4 },
+      })
+      .setOrigin(0.5, 1)
+      .setDepth(12);
+    this.tweens.add({
+      targets: t,
+      y: this.player.y - 62,
+      alpha: 0,
+      delay: 1600,
+      duration: 1200,
+      onComplete: () => t.destroy(),
+    });
   }
 
   // --- Sleep & Wait (classic RPG rest system) ---------------------------------

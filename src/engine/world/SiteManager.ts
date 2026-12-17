@@ -48,7 +48,7 @@ import { getQuestSystem, QUEST_UPDATE_EVENT } from "../gameState/quests";
 /** Payload of the `obsidian-interact` window event (NPC taps). */
 export interface SiteInteractPayload {
   /** NPC flavor — the React side routes to the matching dialog. */
-  kind: "vendor" | "questGiver";
+  kind: "vendor" | "questGiver" | "trainer";
   /** Stable id from the SiteObject (e.g. "vendor", "quest:starter"). */
   id: string;
   /** Display name (e.g. "Bram the peddler"). */
@@ -260,6 +260,15 @@ export class SiteManager {
     return fallback ? this.siteGateAnchor(fallback) : null;
   }
 
+  /**
+   * Tile of the active portal (the tutorial yard's gate to the first town),
+   * or null when no site carries one. The minimap shows a violet portal
+   * marker while the hero is near it, so the way out always reads.
+   */
+  public portalTile(): { tx: number; tz: number } | null {
+    return this.portal ? { tx: this.portal.tx, tz: this.portal.tz } : null;
+  }
+
   /** True when the given object is one of the NPC interact zones. */
   public isInteractive(obj: Phaser.GameObjects.GameObject): boolean {
     return this.interactives.indexOf(obj) !== -1;
@@ -349,6 +358,7 @@ export class SiteManager {
             break;
           case "vendor":
           case "questGiver":
+          case "trainer":
             this.buildNpc(x, y, obj);
             break;
         }
@@ -1523,7 +1533,8 @@ export class SiteManager {
    * side).
    */
   private buildNpc(x: number, y: number, obj: SiteObject): void {
-    const kind: NpcKind = obj.kind === "vendor" ? "vendor" : "questGiver";
+    const kind: NpcKind =
+      obj.kind === "vendor" ? "vendor" : obj.kind === "trainer" ? "trainer" : "questGiver";
     // generateTexture redraws on an existing key, so re-baking per site
     // rebuild (save load / town switch) is safe.
     bakeNpcTexture(this.scene, kind);
@@ -1538,7 +1549,12 @@ export class SiteManager {
 
     // Name label (proximity-faded).
     const t = this.scene.add
-      .text(x, y - 34, obj.text ?? (obj.kind === "vendor" ? "Vendor" : "Elder"), {
+      .text(
+        x,
+        y - 34,
+        obj.text ??
+          (obj.kind === "vendor" ? "Vendor" : obj.kind === "trainer" ? "Trainer" : "Elder"),
+        {
         fontFamily: "monospace",
         fontSize: "11px",
         color: "#e7d9c7",
@@ -1551,9 +1567,11 @@ export class SiteManager {
     this.track(t);
     this.labels.push({ text: t, x, y: y - 30 });
 
-    // Quest-giver gets a bobbing gold "!" — the classic quest beacon. Placed
-    // clear of the 48px sprite (x ± 24) and its staff.
-    if (obj.kind === "questGiver") {
+    // Quest-giver (and the tutorial trainer) get a bobbing gold "!" — the
+    // classic "talk to me" beacon. Placed clear of the 48px sprite (x ± 24)
+    // and its staff. Only the giver's beacon tracks the quest slot; the
+    // trainer's is a permanent orientation cue in the safe yard.
+    if (obj.kind === "questGiver" || obj.kind === "trainer") {
       const bang = this.scene.add
         .text(x + 26, y - 32, "!", {
           fontFamily: "monospace",
@@ -1564,7 +1582,7 @@ export class SiteManager {
         .setOrigin(0.5)
         .setDepth(12);
       this.track(bang);
-      this.questBangs.push(bang);
+      if (obj.kind === "questGiver") this.questBangs.push(bang);
       this.scene.tweens.add({
         targets: bang,
         y: y - 36,
@@ -1579,7 +1597,8 @@ export class SiteManager {
     const zone = this.scene.add.zone(x, y + 4, 72, 72).setInteractive();
     zone.on("pointerdown", () => {
       const payload: SiteInteractPayload = {
-        kind: obj.kind === "vendor" ? "vendor" : "questGiver",
+        kind:
+          obj.kind === "vendor" ? "vendor" : obj.kind === "trainer" ? "trainer" : "questGiver",
         id: obj.id ?? obj.kind,
         name: obj.text ?? "Stranger",
       };

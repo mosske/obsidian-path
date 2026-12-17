@@ -53,6 +53,7 @@ export type SiteObjectKind =
   | "fence" // town perimeter segment
   | "vendor" // NPC: buy/sell gear + potions
   | "questGiver" // NPC: offers the starter quest
+  | "trainer" // NPC: combat tips + skippable dummies (tutorial yard)
   // --- Settlement fabric (Part B §2i B2) ------------------------------------
   | "inn" // tavern: bar + dining hall + rooms for rent (interiors land in B3)
   | "stable" // barn annex of an inn (solid; pens + horses surround it)
@@ -260,13 +261,30 @@ export const TOWN_NAMES = [
 ];
 
 /**
- * The tutorial meadow: a fixed 19x19 plains glade centered on the origin where
- * the hero spawns. Hint signs teach the controls, three practice dummies give
- * the attack something to hit, and a glowing portal at the north edge carries
- * the hero to the starting town.
+ * The tutorial yard: a fixed 19x19 fenced plains glade centered on the origin
+ * where the hero spawns. A full fence ring with two 3-tile gates keeps it a
+ * safe, self-contained space — the NORTH gate aligns with the glowing portal
+ * disc (the way out to the first town), the SOUTH gate aligns with the glade
+ * footpath anchor in roads.ts (tile 0,10), so the road network genuinely
+ * connects on foot instead of dead-ending at a fence. Sergeant Corwin (the
+ * Combat Trainer) offers brief tips on hitting the practice dummies, which
+ * stay optional — the player can skip them anytime and step on the portal.
  */
 export function makeTutorialSite(): Site {
   const r = 9; // half-extent in tiles -> 19x19 glade
+  // Yard fence ring: south + north edges each keep a 3-tile gate centered on
+  // tx 0 (portal above, footpath below); east/west edges stay solid.
+  const fence: SiteObject[] = [];
+  for (let dx = -r; dx <= r; dx++) {
+    if (Math.abs(dx) > 1) {
+      fence.push({ kind: "fence", tx: dx, tz: -r }); // north gate gap: tx -1..1
+      fence.push({ kind: "fence", tx: dx, tz: r }); // south gate gap: tx -1..1
+    }
+  }
+  for (let dz = -r + 1; dz <= r - 1; dz++) {
+    fence.push({ kind: "fence", tx: -r, tz: dz });
+    fence.push({ kind: "fence", tx: r, tz: dz });
+  }
   return {
     id: "tutorial",
     kind: "tutorial",
@@ -275,16 +293,23 @@ export function makeTutorialSite(): Site {
     biome: "plains",
     safe: true,
     objects: [
-      // Hint banners around the spawn, read in a natural walking order.
-      { kind: "sign", tx: -2, tz: 2, text: "Move: flick the stick or WASD\n(one step per turn)" },
-      { kind: "sign", tx: 2, tz: 2, text: "Attack: tap the sword or Space\n(auto-turns to the nearest foe)" },
-      { kind: "sign", tx: -2, tz: -2, text: "Dodge: tap » or Shift\nto hop clear" },
-      { kind: "sign", tx: 2, tz: -2, text: "Practice on the dummies,\nthen take the portal north" },
-      // Practice dummies — a small row to the east of spawn.
+      ...fence,
+      // Hint banners, read in a natural walking order — each one orients the
+      // player toward the trainer, the (optional) dummies, or the way out.
+      { kind: "sign", tx: -2, tz: 2, text: "Sergeant Corwin (west) teaches\nthe basics. The dummies east are\npractice — optional." },
+      { kind: "sign", tx: 2, tz: 2, text: "North gate: step on the portal\ndisc to travel to the first\ntown. Skip training anytime." },
+      { kind: "sign", tx: -2, tz: -2, text: "South gate: the footpath joins\nthe road to town. Rats and\nboars roam the wilds beyond." },
+      { kind: "sign", tx: 2, tz: -2, text: "In town, Elder Rowan offers\n'Cull the Rats' — look for the\ngold '!' near the well." },
+      // The Combat Trainer: tips on hitting the dummies, with an explicit
+      // skip path to the portal. Stands west of spawn, clear of the signs.
+      { kind: "trainer", tx: -4, tz: 1, id: "trainer", text: "Sgt. Corwin" },
+      // Practice dummies — a small row to the east of spawn, harmless and
+      // fully skippable.
       { kind: "dummy", tx: 4, tz: 0 },
       { kind: "dummy", tx: 5, tz: 0 },
       { kind: "dummy", tx: 6, tz: 0 },
-      // The portal: a glowing gate at the north edge of the glade.
+      // The portal: a glowing disc two tiles inside the north gate, so the
+      // gate gap frames it as "the way out".
       { kind: "portal", tx: 0, tz: -7, id: "toTown", text: "Portal" },
     ],
   };

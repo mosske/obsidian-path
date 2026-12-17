@@ -351,6 +351,11 @@ checks, then the player re-tests on device.
     pointer-events-none; store resets on scene teardown.
 
 ### Milestone 7 — Ultima/Tibia art pass + NPC sizing + enterable interiors
+- **Status: PARTIAL.** The sprite/tile *pipeline* shipped (multi-tone terrain,
+  proportional 32×32 characters, enterable furnished interiors), but the art
+  itself is still placeholder-grade in places — "Ultima VII / Tibia" is the
+  target look, not the finished result. Tile/sprite visual refinement is
+  ongoing work; do not treat this milestone as visually complete.
 - **Art pass**: terrain, props, NPCs, and monsters move away from boxy
   placeholders toward richer Ultima/Tibia-inspired pixel art (outlined sprites,
   shading, per-biome props).
@@ -603,13 +608,40 @@ the-obsidian-path/
         ├── RestModal.tsx       # Sleep/Wait modal: presets + free picker, combat-gated
         ├── ShopModal.tsx       # NEW (M3b): vendor buy screen — live gold, stock rows, Buy/Owned states
         ├── QuestDialog.tsx     # NEW (M3b): elder exchange — offer / in-progress / done states
-        ├── Minimap.tsx         # NEW (M6): corner minimap — 25×25 patch, quest/town markers, rim guide arrows
+        ├── TrainerDialog.tsx   # NEW (playtest 2): sergeant's combat brief + skip-to-portal path
+        ├── Minimap.tsx         # NEW (M6): corner minimap — 25×25 patch, town/portal/quest markers, rim guide arrows
         └── HudPanel.tsx        # dark panel wrapper
 ```
 
 ## 6. Progress Log
-- [x] **PART B3 — Ultima VII/Tibia art pass & enterable interiors (§2i)** —
-  shipped:
+- [x] **PLAYTEST PASS 2 — Tutorial yard, combat trainer, portal flow, minimap markers** — shipped:
+  - **Tutorial yard** (`sites.ts`): the glade becomes a fenced 19×19 yard —
+    a full fence ring with a 3-tile NORTH gate framing the portal disc as
+    "the way out" and a 3-tile SOUTH gate aligned with the `roads.ts`
+    footpath anchor (tile 0,10), so the road network genuinely connects on
+    foot instead of dead-ending at a fence. Hint signs rewritten to orient:
+    trainer, optional dummies, portal north, road south, Elder Rowan's first
+    quest. The yard stays enemy-free (safe-site spawn suppression).
+  - **Combat trainer NPC**: new `trainer` site-object kind + sergeant sprite
+    (`npcSprites.ts` — crimson armor, pauldrons, back-sword, brow scar) +
+    `TrainerDialog.tsx`: four short combat tips and an explicit skip path —
+    the dummies are optional, and the portal disc through the north gate goes
+    straight to the first town whenever the player wants.
+  - **Portal → village flow**: portal arrival now shows an orientation
+    flourish ("Find Elder Rowan — the gold '!'"), the cyan town marker is
+    always on the minimap, and the starter-quest rats spawn naturally in the
+    surrounding plains biome with `ensureQuestTargets` keeping ≥3 alive near
+    the player after acceptance.
+  - **Minimap multi-markers** (`minimap.ts` + `Minimap.tsx`): `marker` →
+    `markers[]` — town anchor (cyan), portal while the hero is near it
+    (violet, 24-tile range; travel is one-way, so a distant marker would be
+    a lie), and up to 3 nearest living quest targets (gold); rim guide
+    arrows + screen-reader labels updated to match.
+  - **Honesty note**: the B3 "Ultima VII/Tibia art pass" claim is toned down
+    to PARTIAL — the pipeline shipped, the art still needs visual refinement.
+  - Verified: typecheck 0 errors, `next build` green.
+- [~] **PART B3 — Ultima VII/Tibia art pass & enterable interiors (§2i)** —
+  PARTIAL (pipeline + interiors shipped; art polish ongoing):
   - **B3a terrain multi-tone pass** (`terrain.ts`): per-biome tone ramps,
     deterministic texture stamps, Bayer-dither biome edge transitions, shore/
     waterline treatment — terrain reads as painted landscape, not flat fills.

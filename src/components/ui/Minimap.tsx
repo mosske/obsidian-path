@@ -10,9 +10,17 @@ const CELL = 4;
 /** Poll cadence — the engine only swaps frames at ~4Hz anyway. */
 const POLL_MS = 500;
 
-/** Quest markers read gold, the town anchor reads soft cyan (matches engine). */
+/** Quest markers read gold, the town anchor soft cyan, the portal violet. */
 const QUEST_COLOR = "#fbbf24";
 const TOWN_COLOR = "#67e8f9";
+const PORTAL_COLOR = "#c4b5fd";
+
+/** Marker color per kind (single source for paint + labels). */
+function markerColor(kind: "quest" | "town" | "portal"): string {
+  if (kind === "quest") return QUEST_COLOR;
+  if (kind === "portal") return PORTAL_COLOR;
+  return TOWN_COLOR;
+}
 
 /** Compass word for a tile delta (screen-reader label support). */
 function dirWord(dx: number, dz: number): string {
@@ -24,11 +32,19 @@ function dirWord(dx: number, dz: number): string {
 
 /** Human description of the current frame, for the canvas aria-label. */
 function frameLabel(f: MinimapFrame): string {
-  if (!f.marker) return "Minimap. No waypoint tracked.";
-  const dist = Math.max(Math.abs(f.marker.dx), Math.abs(f.marker.dz));
-  const where = dist === 0 ? "right here" : `${dist} tiles ${dirWord(f.marker.dx, f.marker.dz)}`;
-  const what = f.marker.kind === "quest" ? `Quest target: ${f.marker.label}` : `Town: ${f.marker.label}`;
-  return `Minimap. ${what} is ${where}.`;
+  if (f.markers.length === 0) return "Minimap. No waypoints tracked.";
+  const parts = f.markers.slice(0, 4).map((m) => {
+    const dist = Math.max(Math.abs(m.dx), Math.abs(m.dz));
+    const where = dist === 0 ? "right here" : `${dist} tiles ${dirWord(m.dx, m.dz)}`;
+    const what =
+      m.kind === "quest"
+        ? `Quest target ${m.label}`
+        : m.kind === "portal"
+          ? "Portal"
+          : "Town";
+    return `${what} is ${where}`;
+  });
+  return `Minimap. ${parts.join(". ")}.`;
 }
 
 /** Small filled triangle pointing along `angle`, tip at (x, y). */
@@ -78,13 +94,13 @@ function drawFrame(canvas: HTMLCanvasElement, f: MinimapFrame): void {
   ctx.fillStyle = "#f8fafc";
   ctx.fillRect(c - 2.5, c - 2.5, 5, 5);
 
-  // 3. Wayfinding marker: a ringed dot when it's on the patch, otherwise a
-  //    triangle clamped to the rim pointing the way (edge guide arrow).
-  const m = f.marker;
-  if (m) {
+  // 3. Wayfinding markers: a ringed dot when on the patch, otherwise a
+  //    triangle clamped to the rim pointing the way (edge guide arrows).
+  //    Town (cyan), portal (violet), quest targets (gold) — up to a handful.
+  for (const m of f.markers) {
     const mx = (f.radius + m.dx) * CELL + CELL / 2;
     const my = (f.radius + m.dz) * CELL + CELL / 2;
-    const color = m.kind === "quest" ? QUEST_COLOR : TOWN_COLOR;
+    const color = markerColor(m.kind);
     if (mx >= -CELL && mx <= px + CELL && my >= -CELL && my <= px + CELL) {
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
@@ -109,9 +125,10 @@ function drawFrame(canvas: HTMLCanvasElement, f: MinimapFrame): void {
  * A 25×25 downsampled tile patch centered on the hero, painted from the
  * engine's solidity query colors: rivers grade by depth (darker = deeper =
  * impassable), fords brighten (wadeable), mountain passes read as a warm
- * trail, and blocked tiles darken. The active quest target rides as a gold
- * marker (the town anchor, cyan, when no hunt is open); off-patch markers
- * clamp to the rim as guide arrows so the way is never lost.
+ * trail, and blocked tiles darken. Wayfinding markers ride along — the town
+ * anchor (cyan), the tutorial portal while near it (violet), and the nearest
+ * living quest targets (gold); off-patch markers clamp to the rim as guide
+ * arrows so the way is never lost.
  *
  * Pure display: taps pass straight through (pointer-events-none), and the
  * only state is the imperative canvas paint — no React churn per frame.

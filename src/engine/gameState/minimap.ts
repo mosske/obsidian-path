@@ -9,9 +9,10 @@
  * is precomputed from the world's single-source-of-truth solidity query (the
  * same module that blocks steps, routes A*, and occludes light), so the map
  * never shows a walkable lie. Wayfinding markers ride along as tile offsets
- * relative to the player (the nearest living quest foe, else the town anchor);
+ * relative to the player — the town anchor (cyan), the tutorial portal while
+ * the hero is near it (violet), and up to three living quest targets (gold);
  * the HUD clamps off-patch markers to the frame rim as guide arrows so the
- * player can never lose the way back from the outskirts.
+ * player can never lose the way.
  */
 
 import { getBiome, waterRingRgb, WATER_FORD } from "../systems/biomes";
@@ -26,10 +27,10 @@ export interface MinimapMarker {
   /** Tile delta from the player (east +x, south +z). */
   dx: number;
   dz: number;
-  /** Human label (quest title / "Town") for the HUD's accessible description. */
+  /** Human label (quest title / "Town" / "Portal") for the HUD's accessible description. */
   label: string;
-  /** Quest targets read gold; the town anchor reads soft cyan. */
-  kind: "quest" | "town";
+  /** Quest targets read gold; the town anchor soft cyan; the portal violet. */
+  kind: "quest" | "town" | "portal";
 }
 
 /** One throttled minimap snapshot (rebuilt wholesale by the engine, ~4Hz). */
@@ -44,8 +45,8 @@ export interface MinimapFrame {
   solids: boolean[];
   /** The player's tile — the exact center of the frame. */
   playerTile: { tx: number; tz: number };
-  /** Active wayfinding marker, or null when nothing is being tracked. */
-  marker: MinimapMarker | null;
+  /** Active wayfinding markers (town / portal / quest targets), possibly empty. */
+  markers: MinimapMarker[];
   /** Monotonic counter so the HUD can skip redundant redraws. */
   stamp: number;
 }
