@@ -345,6 +345,10 @@ export class GameScene extends Phaser.Scene {
       this.attachEnemyLights(enemy);
     };
     this.combat.onDespawn = (enemy) => this.detachEnemyLights(enemy);
+    // A knocked-down training dummy resets in place (no loot/XP/quest credit)
+    // — the floating cue names it so the reset reads as tutorial mechanics,
+    // not as a phantom kill or a broken prop.
+    this.combat.onDummyReset = (enemy) => this.dummyResetFeedback(enemy);
 
     // Sites (overhaul M3): the tutorial glade + this run's starting town, plus
     // (Part B §2i B2) this world's settlements — derived deterministically from
@@ -387,14 +391,27 @@ export class GameScene extends Phaser.Scene {
       // The combat system consults the sites for two seams: safe ground fields
       // no encounters, and site ground wins over the noise biome (so a town
       // sitting on Veil-colored noise never spawns horrors or ticks harshness).
+      // Both queries read the site LIST (constructor data), never the built
+      // visuals — so they stay valid even if a build step fails below.
       this.combat.setSafeZoneCheck((x, y) => siteManager.isSafe(x, y));
       this.combat.setBiomeOverride((x, y) => siteManager.biomeAt(x, y));
-      await this.siteManager.build();
     } catch (err) {
-      console.error("[GameScene] site generation/build failed — continuing without settlements", err);
+      console.error("[GameScene] site generation failed — continuing without sites", err);
       this.siteManager = undefined;
       this.combat.setSafeZoneCheck(() => false);
       this.combat.setBiomeOverride(() => null);
+    }
+    // Build is deliberately OUTSIDE the wiring catch above (playtest fix):
+    // tearing the manager down on a build failure dropped the yard's
+    // dry-ground override — the portal rendered on raw water noise — AND
+    // re-enabled encounters right next to the player, both from one partial
+    // throw. The overrides read constructor data and must survive; a partial
+    // build now means missing visuals at worst, never a broken world
+    // contract (SiteManager.build itself isolates per-site failures).
+    try {
+      await this.siteManager?.build();
+    } catch (err) {
+      console.error("[GameScene] site build failed — site ground/safe zones stay wired", err);
     }
 
     // Milestone 6 (§2h): the world's collision truth. One cached solidity
@@ -1616,6 +1633,20 @@ export class GameScene extends Phaser.Scene {
     }).setOrigin(0.5).setDepth(12);
     t.setAlpha(1);
     this.tweens.add({ targets: t, y: this.player.y - 48, alpha: 0, duration: 600, onComplete: () => t.destroy() });
+  }
+
+  /**
+   * Floating cue when a training dummy is knocked down and resets (playtest
+   * fix): the dummy pays no loot/XP/quest credit — it just stands back up.
+   * Naming the reset keeps practice swings from reading as wasted effort.
+   */
+  private dummyResetFeedback(enemy: Enemy): void {
+    const t = this.add.text(enemy.x, enemy.y - 28, "the dummy resets", {
+      fontFamily: "monospace",
+      fontSize: "13px",
+      color: "#b99a5f",
+    }).setOrigin(0.5).setDepth(12);
+    this.tweens.add({ targets: t, y: enemy.y - 52, alpha: 0, duration: 750, onComplete: () => t.destroy() });
   }
 
   /**

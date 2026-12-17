@@ -614,6 +614,40 @@ the-obsidian-path/
 ```
 
 ## 6. Progress Log
+- [x] **PLAYTEST PASS 3 — Tutorial safety + portal ground + dummy interactivity fixes** — shipped (4 files):
+  - **Root cause of "enemies in the tutorial" + "portal in deep water": one partial throw.**
+    The sites block in `game.ts` wired the safe zone + dry-ground override and then ran
+    `siteManager.build()` in the SAME try — if any site's builder threw, the catch tore the
+    manager down and nulled `setSafeZoneCheck`/`setBiomeOverride`, so the world reverted to raw
+    noise: encounters spawned right next to the player (96px ring), and the yard's dry-ground
+    override vanished, rendering the portal on deep water. The tutorial yard is placed at the
+    origin regardless of terrain, and natural ground there is water on nearly every seed (98/361
+    yard tiles on the first roll; 0/40 seeds pass a natural-dry check — the yard has ALWAYS been
+    artificial dry ground via the site override, so losing the override was guaranteed to flood
+    it). **Fix**: data wiring is now split from visuals — the safe-zone + biome overrides read
+    the site LIST (constructor data) and wire in their own try/catch; `build()` runs outside it,
+    so a build failure keeps the world contract intact and only logs.
+  - **`SiteManager.build()` isolation**: per-site try/catch (one bad builder no longer skips
+    later sites or the dummy spawn loop — the orphan-signs/no-dummies symptom), per-spawn dummy
+    catch, and a `finally` that arms `_ready` (a partial build can no longer leave the portal
+    trigger dead and strand the hero in the tutorial).
+  - **Tutorial ground enforcement**: `enforceTutorialPlacement` validates portal / trainer /
+    dummy tiles against the structure-solidity map before drawing; a blocked tile relocates to
+    the nearest free yard tile (ring scan, logged), and a blocked spawn center (0,0) is flagged.
+    Site tiles are forced dry by `describeTile`'s siteBiome seam, so dry + walkable ground is
+    now guaranteed for every tutorial entity.
+  - **Strict safe-zone spawn filter**: `spawnOne` now re-rolls/skips safe-site tiles too
+    (previously only the player's own tile gated the pack via `poolFor` — a hero standing just
+    outside the fence could still draw a hostile inside the yard).
+  - **Signs answer taps**: tap zones pin the hint text fully visible for 2.4s
+    (`FadedLabel.pinUntil`, honored by the proximity fade); the zones join `interactives` so a
+    tap is not also spent as a sword swing / walk step.
+  - **Dummies reset, never die**: a knocked-down dummy pays no death burst / loot / XP / quest
+    credit / kill count — the reap pass resets it to full vitality (`Enemy.resetForTraining`,
+    white pulse) with a floating "the dummy resets" cue via the new `CombatSystem.onDummyReset`
+    hook. Practice stays optional and endless; the portal remains the way out.
+  - `npm run typecheck` + `npm run build` green.
+
 - [x] **PLAYTEST PASS 2 — Tutorial yard, combat trainer, portal flow, minimap markers** — shipped:
   - **Tutorial yard** (`sites.ts`): the glade becomes a fenced 19×19 yard —
     a full fence ring with a 3-tile NORTH gate framing the portal disc as

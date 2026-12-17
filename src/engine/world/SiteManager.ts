@@ -74,6 +74,12 @@ interface FadedLabel {
   text: Phaser.GameObjects.Text;
   x: number;
   y: number;
+  /**
+   * While `scene.time.now < pinUntil`, the label stays fully visible
+   * regardless of hero distance — set by a sign's tap zone so the sign
+   * visibly answers a click/tap (playtest fix).
+   */
+  pinUntil?: number;
 }
 
 /** Stable light key for the tutorial portal. */
@@ -81,6 +87,9 @@ const PORTAL_LIGHT_KEY = "site:portal";
 
 /** Distance (px) at which proximity labels fade fully in. */
 const LABEL_RADIUS = 176;
+
+/** How long a tapped sign pins its hint text fully visible (ms). */
+const SIGN_PIN_MS = 2400;
 
 /** Wall-band palettes per wall style (top-down wall ring, B3b). */
 const WALL_PAL: Record<WallStyle, { base: number; shade: number; joint: number; frame: number }> = {
@@ -310,71 +319,143 @@ export class SiteManager {
     this.buildingByTile.clear();
     const dummySpots: { x: number; y: number }[] = [];
 
-    for (const site of this.sites) {
-      for (const obj of site.objects) {
-        const { x, y } = tileToWorld(obj.tx, obj.tz);
-        switch (obj.kind) {
-          case "sign":
-            this.buildSign(x, y, obj.text ?? "");
-            break;
-          case "dummy":
-            dummySpots.push({ x, y });
-            break;
-          case "portal":
-            this.buildPortal(x, y, obj);
-            break;
-          case "house":
-            // Enterable multi-tile house/hut when it carries a spec (B3b);
-            // legacy single-tile facade otherwise.
-            if (obj.b) this.buildBuilding(obj);
-            else this.buildHouse(x, y);
-            break;
-          case "well":
-            this.buildWell(x, y);
-            break;
-          case "fence":
-            this.buildFence(x, y);
-            break;
-          // --- Settlement fabric (Part B §2i B2) -------------------------------
-          case "inn":
-            if (obj.b) this.buildBuilding(obj);
-            else this.buildInn(x, y, obj);
-            break;
-          case "shop":
-            // Enterable shop building (B3b): footprint + furnished interior.
-            if (obj.b) this.buildBuilding(obj);
-            break;
-          case "stable":
-            this.buildStable(x, y);
-            break;
-          case "gatepost":
-            this.buildGatepost(x, y, obj);
-            break;
-          case "orchard":
-            this.buildOrchard(x, y);
-            break;
-          case "livestock":
-            this.buildLivestock(x, y, obj);
-            break;
-          case "vendor":
-          case "questGiver":
-          case "trainer":
-            this.buildNpc(x, y, obj);
-            break;
+    // Tutorial ground enforcement (playtest fix): the portal, the trainer,
+    // and every practice dummy must stand on walkable ground — never on a
+    // structure tile. Site tiles are forced dry by the solidity query's
+    // siteBiome seam, so the only blockers left are the yard's own
+    // structures; a blocked placement is relocated to the nearest free tile
+    // in the yard and logged, so a data slip can never park the portal or a
+    // dummy inside a fence again.
+    const tutorial = this.sites.find((s) => s.kind === "tutorial");
+    if (tutorial) this.enforceTutorialPlacement(tutorial);
+
+    try {
+      for (const site of this.sites) {
+        // Per-site isolation (playtest fix): one site's builder throwing used
+        // to abort every later site AND the dummy spawn loop below — the
+        // tutorial's dummies never appeared while the already-drawn props
+        // (signs, portal) stayed as orphans. Each site now builds or logs
+        // independently.
+        try {
+          for (const obj of site.objects) {
+            const { x, y } = tileToWorld(obj.tx, obj.tz);
+            switch (obj.kind) {
+              case "sign":
+                this.buildSign(x, y, obj.text ?? "");
+                break;
+              case "dummy":
+                dummySpots.push({ x, y });
+                break;
+              case "portal":
+                this.buildPortal(x, y, obj);
+                break;
+              case "house":
+                // Enterable multi-tile house/hut when it carries a spec (B3b);
+                // legacy single-tile facade otherwise.
+                if (obj.b) this.buildBuilding(obj);
+                else this.buildHouse(x, y);
+                break;
+              case "well":
+                this.buildWell(x, y);
+                break;
+              case "fence":
+                this.buildFence(x, y);
+                break;
+              // --- Settlement fabric (Part B §2i B2) -------------------------------
+              case "inn":
+                if (obj.b) this.buildBuilding(obj);
+                else this.buildInn(x, y, obj);
+                break;
+              case "shop":
+                // Enterable shop building (B3b): footprint + furnished interior.
+                if (obj.b) this.buildBuilding(obj);
+                break;
+              case "stable":
+                this.buildStable(x, y);
+                break;
+              case "gatepost":
+                this.buildGatepost(x, y, obj);
+                break;
+              case "orchard":
+                this.buildOrchard(x, y);
+                break;
+              case "livestock":
+                this.buildLivestock(x, y, obj);
+                break;
+              case "vendor":
+              case "questGiver":
+              case "trainer":
+                this.buildNpc(x, y, obj);
+                break;
+            }
+          }
+        } catch (err) {
+          console.error(`[SiteManager] failed building "${site.kind}" site objects — continuing`, err);
         }
       }
-    }
 
-    // Dummies last: they route through combat.onSpawn (lightify + lights).
-    for (const spot of dummySpots) {
-      const dummy = await this.opts.combat.spawnAt("dummy", spot.x, spot.y);
-      if (dummy) this.dummies.push(dummy);
+      // Dummies last: they route through combat.onSpawn (lightify + lights).
+      // A failed spawn is logged and skipped, never fatal to the rest.
+      for (const spot of dummySpots) {
+        try {
+          const dummy = await this.opts.combat.spawnAt("dummy", spot.x, spot.y);
+          if (dummy) this.dummies.push(dummy);
+        } catch (err) {
+          console.error("[SiteManager] practice dummy spawn failed — continuing", err);
+        }
+      }
+    } finally {
+      // The portal trigger + label fades live in update(), gated on _ready —
+      // a partial build must still arm them, or the hero would be stranded in
+      // the tutorial with a dead portal.
+      this._ready = true;
+      // Sync fresh beacons with the current quest slot (a restored save may
+      // already carry an accepted quest — the "!" should not greet them).
+      this.onQuestUpdate();
     }
+  }
 
-    this._ready = true;
-    // Sync fresh beacons with the current quest slot (a restored save may
-    // already carry an accepted quest — the "!" should not greet them).
-    this.onQuestUpdate();
+  /**
+   * Tutorial placement enforcement (playtest fix): portal / trainer / dummy
+   * tiles that sit on a structure are relocated to the nearest free tile in
+   * the yard (ring scan outward from the requested tile). The spawn center
+   * (0,0) is the tutorial's respawn anchor — a structure landing on it is
+   * flagged loudly (it would seat the hero inside a fence).
+   */
+  private enforceTutorialPlacement(site: Site): void {
+    const rect = site.rect;
+    const freeTile = (tx: number, tz: number): { tx: number; tz: number } | null => {
+      for (let r = 0; r <= 12; r++) {
+        for (let dx = -r; dx <= r; dx++) {
+          for (let dz = -r; dz <= r; dz++) {
+            if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue; // ring only
+            const nx = tx + dx;
+            const nz = tz + dz;
+            if (nx < rect.tx0 || nx > rect.tx1 || nz < rect.tz0 || nz > rect.tz1) continue;
+            if (!this.solidTiles.has(`${nx},${nz}`)) return { tx: nx, tz: nz };
+          }
+        }
+      }
+      return null;
+    };
+    for (const obj of site.objects) {
+      if (obj.kind !== "portal" && obj.kind !== "trainer" && obj.kind !== "dummy") continue;
+      const key = `${obj.tx},${obj.tz}`;
+      if (!this.solidTiles.has(key)) continue;
+      const spot = freeTile(obj.tx, obj.tz);
+      if (!spot) {
+        console.error(`[SiteManager] tutorial ${obj.kind} at ${key} has no free tile in the yard`);
+        continue;
+      }
+      console.warn(
+        `[SiteManager] tutorial ${obj.kind} was on blocked tile ${key} — relocated to ${spot.tx},${spot.tz}`,
+      );
+      obj.tx = spot.tx;
+      obj.tz = spot.tz;
+    }
+    if (this.solidTiles.has("0,0")) {
+      console.error("[SiteManager] tutorial spawn center (0,0) is blocked by a structure");
+    }
   }
 
   /**
@@ -429,7 +510,10 @@ export class SiteManager {
 
     for (const l of this.labels) {
       const d = Math.hypot(player.x - l.x, player.y - l.y);
-      const target = d < LABEL_RADIUS ? 1 : 0;
+      // A tapped sign stays readable for a beat (pinUntil) even if the hero
+      // has stepped away; otherwise proximity alone drives the fade.
+      const pinned = l.pinUntil !== undefined && this.scene.time.now < l.pinUntil;
+      const target = pinned || d < LABEL_RADIUS ? 1 : 0;
       l.text.setAlpha(l.text.alpha + (target - l.text.alpha) * 0.18);
     }
 
@@ -502,6 +586,19 @@ export class SiteManager {
       .setAlpha(0);
     this.track(t);
     this.labels.push({ text: t, x: x + 32, y: y + 40 });
+
+    // Tap zone (playtest fix): signs used to be inert — clicking one did
+    // nothing and it read as a broken prop. A tap now pins the hint text
+    // fully visible for a couple of seconds (the proximity fade honors the
+    // pin), so the sign always answers input. The zone joins `interactives`
+    // so the tap is not also spent on a sword swing or a walk step.
+    const zone = this.scene.add.zone(x + 32, y + 8, 64, 64).setInteractive();
+    zone.on("pointerdown", () => {
+      const label = this.labels.find((l) => l.text === t);
+      if (label) label.pinUntil = this.scene.time.now + SIGN_PIN_MS;
+    });
+    this.track(zone);
+    this.interactives.push(zone);
   }
 
   /** The tutorial portal: obsidian pillars + lintel, violet glow, soft light. */

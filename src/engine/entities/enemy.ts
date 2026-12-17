@@ -291,6 +291,28 @@ export class Enemy {
     this.target = target;
   }
 
+  /**
+   * Training-dummy reset (playtest fix): dummies never die for real — the
+   * CombatSystem reaps them back to full vitality instead of paying out loot /
+   * XP / quest credit. The sprite pulses white like a hit so the reset reads
+   * on screen.
+   */
+  public resetForTraining(): void {
+    this.vitality = this.maxVitality;
+    const s = this.sprite;
+    if (s && s.active) {
+      s.setAlpha(0.35);
+      this.scene.tweens.add({
+        targets: s,
+        alpha: 1,
+        duration: 260,
+        onComplete: () => {
+          if (s.active) s.setAlpha(1);
+        },
+      });
+    }
+  }
+
   /** Register sibling enemies in this pack (API continuity; no longer used). */
   public setPack(pack: Enemy[]): void {
     this.pack = pack;

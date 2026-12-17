@@ -99,6 +99,12 @@ export class CombatSystem {
   public onSpawn?: (enemy: Enemy) => void;
   /** Optional despawn callback (scene-owned): fired immediately before an enemy is destroyed. */
   public onDespawn?: (enemy: Enemy) => void;
+  /**
+   * Optional dummy-reset callback (scene-owned): fired when a practice dummy
+   * is knocked down and creaks back up at full vitality — NO kill payoff
+   * (loot/XP/quest credit) is paid for it (playtest fix).
+   */
+  public onDummyReset?: (enemy: Enemy) => void;
 
   /**
    * Optional safe-zone predicate (scene-owned, overhaul M3): when it returns
@@ -315,6 +321,14 @@ export class CombatSystem {
 
     const dead = this.enemies.filter((e) => !e.isAlive);
     for (const e of dead) {
+      // Practice dummies are never real kills (playtest fix): no death burst,
+      // no loot roll, no XP, no quest credit, no kill counter — the dummy
+      // creaks back up at full vitality so the tutorial stays practice-able.
+      if (e.getFlavorKey() === "dummy") {
+        e.resetForTraining();
+        this.onDummyReset?.(e);
+        continue;
+      }
       // Death-burst particle scatter tinted to the foe's palette accent.
       if (this.effects) {
         const hex = "#" + e.getDeathColor().toString(16).padStart(6, "0");
@@ -416,15 +430,19 @@ export class CombatSystem {
 
     // M6: never place a foe on a blocker (deep river bed, peak, boulder,
     // fence) — re-roll the ring; if the whole neighborhood is solid, skip
-    // this spawn rather than trapping it inside terrain.
-    if (this.isBlocked(x, y)) {
+    // this spawn rather than trapping it inside terrain. Safe sites are
+    // re-rolled too (playtest fix): the pack gate at poolFor() only checks
+    // the PLAYER's tile, so a hero standing just outside the tutorial fence
+    // could still draw a foe inside the yard — hostile spawns never cross a
+    // safe-site border, however close the roll lands.
+    if (this.isBlocked(x, y) || this.isSafeAt(x, y)) {
       let found = false;
       for (let attempt = 0; attempt < 12 && !found; attempt++) {
         const a = Math.random() * Math.PI * 2;
         const d = this.spawnRadius / 2 + (Math.random() - 0.5) * 48;
         const nx = this.player.x + Math.cos(a) * d;
         const ny = this.player.y + Math.sin(a) * d;
-        if (!this.isBlocked(nx, ny)) {
+        if (!this.isBlocked(nx, ny) && !this.isSafeAt(nx, ny)) {
           x = nx;
           y = ny;
           found = true;
